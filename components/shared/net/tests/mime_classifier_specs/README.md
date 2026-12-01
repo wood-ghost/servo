@@ -3,7 +3,7 @@
 ## Library specification layout
 
 The production specification modules are under
-`components/shared/net/mime_classifier_specs/mime_api/`:
+`components/shared/net/verus_specs/external/mime/`:
 
 | File | Responsibility |
 | --- | --- |
@@ -12,6 +12,9 @@ The production specification modules are under
 | `mime.rs` | `MimeView`, view/essence functions, external API contracts including `FromStr`/`str::parse`, and native-valued parsing/essence proof support |
 | `name.rs` | `name_identity`, the `Name` external type and operation contracts, and equality axioms |
 | `parser.rs` | Parsing requirements, parser automata, execution model and state-machine proofs |
+| `parameters.rs` | One parameter iteration, ordered storage and the pinned crate's compact charset representation |
+| `http_quoted_string.rs` | Quoted-value scanner and its correspondence to the child automaton's completed traces |
+| `evaluation.rs` | Proved evaluation of the parent automaton, for both successful and rejected inputs |
 
 The `mime` and `name` implementation modules are private, with their public
 items re-exported through `mime_api`. In particular, a glob import of `mime_api`
@@ -30,6 +33,7 @@ including the unfinished parsing relation and known equality-model gaps.
 test_verify_one_file! {
     #[test] parse_plain_mime verus_code! {
         use vstd::prelude::*;
+        broadcast use crate::mime_api::mime_parse_lemmas;
 
         fn test() {
             let mime = "text/html".parse::<mime::Mime>().unwrap();
@@ -59,7 +63,7 @@ assertions: these external methods currently lack specification-mode call
 redirection. String contents are compared through `@`, rather than logical
 equality of `&str` values. When testing `PartialEq`, the comparison itself runs
 in an executable `let` statement and its boolean result is asserted. The harness
-injects the existing `mime_api/mod.rs` umbrella as
+injects the existing `verus_specs/external/mime/mod.rs` umbrella as
 `crate::mime_api`, including its external contracts.
 
 ## Cases and current specification work
@@ -72,19 +76,60 @@ Rejection tests still require `Ok(())`: Verus must prove that parsing returns
 
 The duplicate-name case expects both ordered entries in `MimeView.params` and
 checks the executable `get_param("foo")` result against `"first"`. Ordinary Rust
-`params()` retains both duplicate entries; the current automaton filters the
-second entry, so the Rust-expected sequence is a pending fidelity regression.
+`params()` and the automaton both retain duplicate entries. The text pairs in
+`MimeView.params` are projected from the same entry sequence used by `get_param`.
 
 These are specifications-to-be-satisfied tests. `mime_parse_requires` currently
 checks nothing (`true`), and the parsing contract uses the state-machine result.
 Correspondence between that model and the Rust library remains unfinished.
-The MIME cases keep `=> Ok(())` even while they fail; the tests add no assumptions,
-external bodies, or exemptions.
+The parser client cases require `=> Ok(())`, including those proving that a
+malformed header returns `Err`.
 
 Three `harness_*` controls distinguish a verified assertion, a deliberately
 failing assertion, and Rust type error `E0308`. Only the latter two controls
 expect an error. Missing tools, crashes, timeouts, and arbitrary compiler errors
 do not count as an expected assertion failure.
+
+### Pinned-crate parser automata (`mime_parser`, 2026-12-01)
+
+The parent scans the original input without trimming. After the head, each DSL
+transition consumes one parameter, finishes at EOF, or fails. `LoopHead` points
+at a semicolon, and every successful iteration advances. `mime 0.3.17` skips
+only SPACE at parameter boundaries, accepts an empty unquoted value at EOF but
+not immediately before `;`, and preserves duplicate entries in order. Only charset
+values are ASCII-lowercased. If a compact `; charset="UTF-8"` is followed by
+another parameter, the crate reconstructs the first value's offsets and exposes
+`"utf-` (an opening quote and four characters). The model and a native regression
+cover this behavior and the ordinary custom-parameter storage path.
+
+`lemma_evaluate_mime` proves that the scanner's optional view agrees with the
+terminal DSL state for **every** input, including failures. The quoted scanner is
+likewise related to a completed child-machine trace. These are model proofs; the
+contract for Rust's external `FromStr` implementation remains trusted. The proof
+hints in `parser_client!` and the checked lexical spans in longer examples do
+not limit the parser's input or supply assumed results.
+
+Starting at `572492f4976`, the complete `mime_parse` baseline was **14 passed,
+24 failed**. With the local Verus release `0.2026.11.26.c27071b` (Rust 1.100.0),
+the complete target passes **41 tests, 0 failures, 0 ignored**: all 38 original
+cases plus delimiter, compact-charset, and native Rust regressions. The isolated
+MIME specification crate (including both automata and the evaluation lemmas)
+reported **70 verified, 0 errors** with lifetime and trait-conflict checks enabled.
+Reproduce the client and integration checks from the Servo root:
+
+```bash
+cargo +1.100.0 test --locked --offline -p servo-net-traits --test mime_parse
+cargo +1.100.0 test --locked --offline -p servo-net-traits --test mime_api -- from_str
+cargo +1.100.0 verus focus --locked --offline -p servo-net-traits -- \
+  --no-lifetime --no-trait-conflicts --expand-errors --multiple-errors 20
+```
+
+The snippet verifier keeps lifetime and trait-conflict checks enabled. The six
+`from_str` API regressions and all 71 constant regressions also passed. The last
+command reported **224 verified, 0 errors** for the package's verification-enabled
+code with lifetime and trait-conflict checks disabled.
+Formatting/equality of external library types and the separate MIME-list iterator
+are outside the parser suite.
 
 ### Sequence-based MIME parsing: 2026-11-11
 
@@ -264,7 +309,7 @@ existing function-local resource limits include 20 for `MimeClassifier::classify
 and 30 for JavaScript detection and grouped classification. The full MIME API
 regression suite and a whole-browser build are outside these checks.
 
-### Current workflow: upstream trigger support, 2026-10-23
+### Upstream trigger support, 2026-10-23
 
 [Verus PR #3196](https://github.com/verus-lang/verus/pull/3196) merged into
 `main` on 2026-10-16 at `c0e3553145e4bd2e4bc026464c74fb48202c5f07`. It permits
@@ -486,32 +531,32 @@ toolchain-dependent `DefaultHasher` numeric digests.
 
 ## Running
 
-From the Servo root, use the current verifier's Rust toolchain (1.99.1 for the
+From the Servo root, use the current verifier's Rust toolchain (1.100.0 for the
 build recorded above). Cargo passes its toolchain selection through
 `RUSTUP_TOOLCHAIN`, which the verifier also honors:
 
 ```bash
-# The full suite currently fails on the unfinished MIME specifications.
-cargo +1.99.1 test --locked -p servo-net-traits --test mime_parse \
+# All parser regressions, including malformed inputs and native reference cases.
+cargo +1.100.0 test --locked -p servo-net-traits --test mime_parse \
   -- --test-threads=2
 
 # Run the additional API cases.
-cargo +1.99.1 test --locked -p servo-net-traits --test mime_api \
+cargo +1.100.0 test --locked -p servo-net-traits --test mime_api \
   -- --test-threads=2
 
 # Check every library constant.
-cargo +1.99.1 test --locked -p servo-net-traits --test mime_constants \
+cargo +1.100.0 test --locked -p servo-net-traits --test mime_constants \
   -- --test-threads=2
 
 # Run both targets even if one still has failing contracts.
-cargo +1.99.1 test --locked -p servo-net-traits \
+cargo +1.100.0 test --locked -p servo-net-traits \
   --test mime_parse --test mime_api --no-fail-fast -- --test-threads=2
 
 # Check the verifier runner independently of the unfinished contracts.
-cargo +1.99.1 test --locked -p servo-net-traits --test mime_parse harness_
+cargo +1.100.0 test --locked -p servo-net-traits --test mime_parse harness_
 
 # Inspect one parsing contract test.
-cargo +1.99.1 test --locked -p servo-net-traits --test mime_parse \
+cargo +1.100.0 test --locked -p servo-net-traits --test mime_parse \
   parse_plain_mime -- --exact --nocapture
 ```
 
@@ -520,7 +565,7 @@ or select it explicitly for a command:
 
 ```bash
 VERUS_PATH=/home/yizhiy/Desktop/verus/source/target-verus/release/verus \
-  cargo +1.99.1 test --locked -p servo-net-traits --test mime_api \
+  cargo +1.100.0 test --locked -p servo-net-traits --test mime_api \
   constant_components -- --test-threads=2
 ```
 
@@ -537,7 +582,7 @@ nightly-only source-span proc macro and compiler-internal test crate. Failures
 retain generated `test.rs` and complete stdout/stderr logs, with a rerun command.
 
 The runner uses the installed verifier's bundled `vstd` and builtins, plus
-Servo's pinned `verus_state_machines_macros = 0.0.0-2026-06-14-0213`. As in
+Servo's pinned `verus_state_machines_macros = 0.0.0-2026-11-22-0344`. As in
 Verus's own runner, `--internal-test-mode` allows explicit library selection
 without also injecting a second state-machine macro. Dependency artifacts are
 cached below the test profile's `mime-spec-deps/<toolchain>/` directory.

@@ -101,6 +101,38 @@ pub open spec fn collect_code_points(
     }
 }
 
+/// The first position at or after `pos` that does not match, or EOF.
+pub open spec fn scan_end(input: Seq<char>, pos: int, accept: spec_fn(char) -> bool) -> int
+    decreases input.len() - pos,
+{
+    if 0 <= pos < input.len() && accept(input[pos]) {
+        scan_end(input, pos + 1, accept)
+    } else { pos }
+}
+
+pub broadcast proof fn scan_end_bounds(input: Seq<char>, pos: int, accept: spec_fn(char) -> bool)
+    requires 0 <= pos <= input.len(),
+    ensures ({
+        let end = #[trigger] scan_end(input, pos, accept);
+        &&& pos <= end <= input.len()
+        &&& end < input.len() ==> !accept(input[end])
+        &&& forall|i: int| pos <= i < end ==> accept(#[trigger] input[i])
+    }),
+    decreases input.len() - pos,
+{
+    if pos < input.len() && accept(input[pos]) { scan_end_bounds(input, pos + 1, accept); }
+}
+
+pub proof fn scan_end_at(input: Seq<char>, start: int, stop: int, accept: spec_fn(char) -> bool)
+    requires
+        0 <= start <= stop <= input.len(),
+        forall|i: int| start <= i < stop ==> accept(#[trigger] input[i]),
+        stop < input.len() ==> !accept(input[stop]),
+    ensures scan_end(input, start, accept) == stop,
+{
+    scan_end_bounds(input, start, accept);
+}
+
 // https://infra.spec.whatwg.org/#ascii-lowercase
 pub open spec fn ascii_lowercase(input: Seq<char>) -> Seq<char> {
     input.map(|i: int, c: char|

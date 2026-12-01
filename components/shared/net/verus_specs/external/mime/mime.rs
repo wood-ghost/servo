@@ -39,12 +39,30 @@ pub struct MimeView {
     pub params: Seq<(Seq<char>, Seq<char>)>,
 }
 
-pub uninterp spec fn view(mt: &Mime) -> MimeView;
+uninterp spec fn essence_components(mt: &Mime) -> (Seq<char>, Seq<char>, Option<Seq<char>>);
 
 /// Parameter entries in the order returned by mime 0.3.17, including duplicates.
 /// The text pairs in `MimeView` do not include `Name`'s comparison metadata.
-/// TODO: Connect this ordered view to the parsing and constant contracts.
 pub uninterp spec fn parameter_entries<'a>(mt: &'a Mime) -> Seq<(Name<'a>, Name<'a>)>;
+
+/// Project the very same entries used by params()/get_param(), rather than
+/// postulating a correspondence between two independent parameter sequences.
+#[verifier::opaque]
+pub closed spec fn view(mt: &Mime) -> MimeView {
+    let (type_, subtype, suffix) = essence_components(mt);
+    MimeView { type_, subtype, suffix,
+        params: parameter_entries(mt).map(|_, e: (Name, Name)| (name_identity(&e.0), name_identity(&e.1))) }
+}
+
+pub broadcast proof fn lemma_parameter_texts(mt: &Mime)
+    ensures
+        #![trigger parameter_entries(mt)]
+        parameter_entries(mt).len() == view(mt).params.len(),
+        forall|i: int| 0 <= i < parameter_entries(mt).len() ==> {
+            let e = #[trigger] parameter_entries(mt)[i];
+            view(mt).params[i] == (name_identity(&e.0), name_identity(&e.1))
+        },
+{ reveal(view); }
 
 pub open spec fn parameter_name_matches(query: Seq<char>, name: Seq<char>) -> bool {
     &&& query.len() == name.len()

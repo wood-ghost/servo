@@ -1,38 +1,40 @@
 //! Quoted-string handling in the mime 0.3.17 model.
 //! Quoted-string parser model and proofs for `mime 0.3.17`.
 //!
-//! The collector selects a completed trace. The accompanying proofs establish
-//! existence and agreement of completed traces; WHATWG/Rust differences are
-//! documented alongside the transitions.
+//! The scanning equation is the observable result of the deterministic machine;
+//! `collect_http_quoted_string_properties` proves agreement with its completed run.
 
 use verus_state_machines_macros::{case_on_next, state_machine};
 use vstd::prelude::*;
 
-use super::utils::is_rust_quoted_value_char;
+use super::utils::{is_rust_quoted_value_char, scan_end};
 
 verus! {
-
-// Historical compatibility-only model notes; these are no longer input restrictions.
-// Common quoted-value domain for the simplified scan. Rust mime 0.3.17 rejects TAB
-// and mishandles empty quoted values; backslashes have different escaping semantics.
-// The remaining character restriction comes from WHATWG MIME parameter validation.
-    // Compatibility restriction: exclude a reachable missing-closing-quote error.
-    // Covers both EOF after ordinary content ("abc) and EOF after a backslash ("abc\).
-    // WHATWG accepts both; Rust mime 0.3.17 rejects these unterminated quoted values.
-    // TODO: Extend the automaton and compatibility conditions for the remaining branches.
-    // Also exclude collected values outside the common quoted-value domain.
 
 pub ghost enum QuotedStringError {
     MissingQuote,
     InvalidToken,
 }
 
-// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string
-// Historical scaffold notes (superseded by the Rust-parser trace implementation below):
-// TODO: Define using the quoted-string automaton.
-// Models extract-value = true for MIME parsing.
-// Returns (extracted value, updated position); currently a dummy implementation.
-// Intended entry: 0 <= position < input.len() and input[position] == '\u{0022}'.
+// mime 0.3.17 parse.rs:216–229. A quote only closes *after* the first
+// value character. A backslash is data; offsets here count Unicode scalars.
+pub open spec fn quoted_scan(input: Seq<char>, opening: int, pos: int, extract: bool)
+    -> Result<(Seq<char>, int), QuotedStringError>
+{
+    let tail = if pos == opening + 1 && 0 <= pos < input.len() && is_rust_quoted_value_char(input[pos]) {
+        pos + 1
+    } else { pos };
+    let end = scan_end(input, tail, |c: char| c != '"' && is_rust_quoted_value_char(c));
+    if end < 0 || end >= input.len() {
+        Err(QuotedStringError::MissingQuote)
+    } else if end > opening + 1 && input[end] == '"' {
+        Ok((if extract { input.subrange(opening + 1, end) }
+            else { input.subrange(opening, end + 1) }, end + 1))
+    } else {
+        Err(QuotedStringError::InvalidToken)
+    }
+}
+
 pub open spec fn collect_http_quoted_string(
     input: Seq<char>,
     position: int,
@@ -41,14 +43,8 @@ pub open spec fn collect_http_quoted_string(
     recommends
         0 <= position < input.len() && input[position] == '\u{0022}',
 {
-    // TODO: Replace this stub with the Fetch quoted-string automaton.
-    // TODO: Use extract_value here to select the final value or consumed input after choosing a trace.
-    // This only skips the opening quote and returns an empty value; it does not parse quotes.
-    // The former stub above is now replaced by completed-trace selection.
     if 0 <= position < input.len() && input[position] == '\u{0022}' {
-        let trace = choose|trace: Seq<http_quoted_string_automaton::State>|
-            http_quoted_string_complete_trace(input, position, trace);
-        http_quoted_string_output(trace.last(), extract_value)
+        quoted_scan(input, position, position + 1, extract_value)
     } else {
         Err(QuotedStringError::InvalidToken)
     }
@@ -181,9 +177,6 @@ state_machine! {
                 update state = HttpQuotedStringState::Done;
             }
         }
-
-        //TODO: other strings whatwg accepts but Rust rejects
-
 
         #[invariant]
         pub fn positions_in_bounds(&self) -> bool {
@@ -548,13 +541,47 @@ pub open spec fn http_quoted_string_output(
     }
 }
 
-// A completed trace exists for every structurally valid invocation, including failures.
-// All completed traces agree, so the outer function's choice has a unique result.
+// One scan iteration is the machine's check/append/advance path, or a terminal
+// error/closing-quote path. This induction relates the slice to the accumulated value.
+proof fn quoted_scan_refines(pre: http_quoted_string_automaton::State, extract: bool)
+    requires
+        pre.invariant(), pre.state == HttpQuotedStringState::ReadingValue,
+        pre.value == pre.input.subrange(pre.position_start + 1, pre.position),
+    ensures
+        quoted_scan(pre.input, pre.position_start, pre.position, extract) ==
+            http_quoted_string_output(http_quoted_string_trace_from(pre).last(), extract),
+    decreases pre.input.len() - pre.position,
+{
+    let checked = http_quoted_string_step(pre);
+    http_quoted_string_step_correct(pre);
+    http_quoted_string_trace_from_properties(checked);
+    if checked.state == HttpQuotedStringState::ContentReady {
+        let appended = http_quoted_string_step(checked);
+        http_quoted_string_step_correct(checked);
+        http_quoted_string_trace_from_properties(appended);
+        let advanced = http_quoted_string_step(appended);
+        http_quoted_string_step_correct(appended);
+        http_quoted_string_trace_from_properties(advanced);
+        assert(advanced.value =~= pre.input.subrange(pre.position_start + 1, advanced.position));
+        quoted_scan_refines(advanced, extract);
+    } else if checked.state == HttpQuotedStringState::ClosingQuoteReady {
+        let consumed = http_quoted_string_step(checked);
+        http_quoted_string_step_correct(checked);
+        http_quoted_string_trace_from_properties(consumed);
+        let done = http_quoted_string_step(consumed);
+        http_quoted_string_trace_from_properties(done);
+    }
+}
+
+// The scanner agrees with the completed trace, including on errors. Uniqueness
+// above then gives the same output for every completed DSL trace.
 pub proof fn collect_http_quoted_string_properties(
     input: Seq<char>, position: int, extract_value: bool,
 )
     requires 0 <= position < input.len(), input[position] == '\u{0022}',
     ensures
+        http_quoted_string_complete_trace(input, position,
+            http_quoted_string_trace_from(http_quoted_string_initial_state(input, position))),
         collect_http_quoted_string(input, position, extract_value)
             == http_quoted_string_output(
                 http_quoted_string_trace_from(http_quoted_string_initial_state(input, position)).last(),
@@ -567,12 +594,11 @@ pub proof fn collect_http_quoted_string_properties(
 {
     let initial = http_quoted_string_initial_state(input, position);
     http_quoted_string_trace_from_properties(initial);
-    let witness = http_quoted_string_trace_from(initial);
-    // Supply an explicit witness for the completed-trace choice.
-    assert(http_quoted_string_complete_trace(input, position, witness));
-    let trace = choose|trace: Seq<http_quoted_string_automaton::State>|
-        http_quoted_string_complete_trace(input, position, trace);
-    http_quoted_string_complete_trace_unique(initial, trace);
+    http_quoted_string_step_correct(initial);
+    let reading = http_quoted_string_step(initial);
+    http_quoted_string_trace_from_properties(reading);
+    assert(reading.value =~= input.subrange(position + 1, position + 1));
+    quoted_scan_refines(reading, extract_value);
 }
 
 pub proof fn http_quoted_string_input_and_start_preserved(

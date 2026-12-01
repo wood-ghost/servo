@@ -846,12 +846,11 @@ test_verify_one_file! {
 
 // Direct FromStr, errors, and the MIME-list iterator's public API.
 
-// FIXME: (proof): `from_str_requires`, the Ok guarantee for unwrap, and the
-// general parsed-component relation are unfinished.
 test_verify_one_file! {
     #[test] mime_from_str_direct verus_code! {
         use vstd::prelude::*;
         use std::str::FromStr;
+        broadcast use crate::mime_api::mime_parse_lemmas;
 
         fn test() {
             let mime = mime::Mime::from_str("TEXT/PLAIN").unwrap();
@@ -869,12 +868,11 @@ test_verify_one_file! {
     } => Ok(())
 }
 
-// FIXME: (proof): The FromStr precondition is unproved and its contract does not
-// establish Err for this input.
 test_verify_one_file! {
     #[test] mime_from_str_direct_rejects verus_code! {
         use vstd::prelude::*;
         use std::str::FromStr;
+        broadcast use crate::mime_api::mime_evaluation_lemmas;
 
         fn test() {
             let result = mime::Mime::from_str("text");
