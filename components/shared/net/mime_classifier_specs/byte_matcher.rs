@@ -46,7 +46,6 @@ pub(crate) broadcast proof fn lemma_byte_matcher_valid(bm: &ByteMatcher)
 
 // https://mimesniff.spec.whatwg.org/#matching-a-mime-type-pattern
 pub open spec fn pattern_matching_at(input: Seq<u8>, pattern: Seq<u8>, mask: Seq<u8>, ignored: Set<u8>, s: int) -> bool {
-    &&& !(input == pattern)
     // let s: int = get_first_not_ignored_idx(input, ignored);
     // Assert: pattern’s length is equal to mask’s length. 
     &&& pattern.len() == mask.len()
@@ -130,7 +129,6 @@ pub broadcast proof fn position_not_found_implies_no_pattern_matching(
 pub proof fn match_return_some(data: Seq<u8>, pattern: Seq<u8>, mask: Seq<u8>, ignored: Set<u8>, start: int)
     requires
         pattern.len() == mask.len(),
-        !(data == pattern),
         start >= 0,
         start + pattern.len() <= data.len(),
 
@@ -176,17 +174,11 @@ pub proof fn match_return_none(data: Seq<u8>, pattern: Seq<u8>, mask: Seq<u8>, i
 // impl
 impl MIMECheckerSpec for ByteMatcher {
     open spec fn classify_requires(&self, data: Seq<u8>) -> bool {
-        true
+        crate::mime_classifier_specs::requires::byte_matches_requires(self, data)
     }
 
     open spec fn classify_spec(&self, data: Seq<u8>) -> Option<MimeView> {
-        if data == self.pattern@
-            || pattern_matching_success(data,
-                self.pattern@,
-                self.mask@,
-                self.leading_ignore@.to_set(),
-            )
-        {
+        if pattern_matching_success(data, self.pattern@, self.mask@, self.leading_ignore@.to_set()) {
             Some(view(&self.content_type))
         } else {
             None
@@ -200,23 +192,19 @@ impl MIMECheckerSpec for ByteMatcher {
 
 impl MIMECheckerSpec for TagTerminatedByteMatcher {
     open spec fn classify_requires(&self, data: Seq<u8>) -> bool {
-        true
+        self.matcher.classify_requires(data)
     }
 
     open spec fn classify_spec(&self, data: Seq<u8>) -> Option<MimeView> {
         if exists |r: int| #![trigger data[r]]
             0 <= r < data.len()
                 && (data[r] == b' ' || data[r] == b'>')
-                && (
-                    ((data == self.matcher.pattern@)
-                        && r == self.matcher.pattern@.len())
-                    || is_match_result(
-                        data,
-                        self.matcher.pattern@,
-                        self.matcher.mask@,
-                        self.matcher.leading_ignore@.to_set(),
-                        r,
-                    )
+                && is_match_result(
+                    data,
+                    self.matcher.pattern@,
+                    self.matcher.mask@,
+                    self.matcher.leading_ignore@.to_set(),
+                    r,
                 )
         {
             Some(view(&self.matcher.content_type))

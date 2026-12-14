@@ -2,7 +2,8 @@ use vstd::prelude::*;
 
 use mime::Mime;
 use crate::LoadContext;
-use crate::mime_classifier::{ApacheBugFlag, GroupedClassifier, MimeClassifier, NoSniffFlag};
+use crate::mime_classifier::{ApacheBugFlag, ByteMatcher, GroupedClassifier, MimeClassifier, NoSniffFlag};
+use crate::mime_classifier_specs::byte_matcher::pattern_matching_success;
 use crate::mime_classifier_specs::classifier::checker_trait::MIMECheckerSpec;
 use crate::mime_classifier_specs::predicates::{is_audio_video, is_explicit_unknown, is_html, is_image, is_xml};
 use crate::mime_classifier_specs::classifier::algorithms::{
@@ -12,6 +13,16 @@ use crate::mime_classifier_specs::classifier::algorithms::{
 };
 
 verus! {
+
+/// Servo accepts exact equality before skipping leading bytes. Validation checks
+/// the mask but does not rule out ignoring the first byte of the pattern.
+pub(crate) open spec fn byte_matches_requires(matcher: &ByteMatcher, data: Seq<u8>) -> bool {
+    &&& matcher.pattern.len() > 0
+    &&& matcher.pattern.len() == matcher.mask.len()
+    &&& data == matcher.pattern@ ==> pattern_matching_success(
+        data, matcher.pattern@, matcher.mask@, matcher.leading_ignore@.to_set(),
+    )
+}
 
 /// The current `find_map` contract requires the closure's precondition for every
 /// iterator element, including elements after the first successful match.
@@ -44,7 +55,7 @@ pub(crate) open spec fn sniff_unknown_type_requires(
     }
 }
 
-/// Require input safety only for the classifier groups selected by this call.
+/// Require matcher preconditions only for the classifier groups selected by this call.
 /// Configuration validation and WHATWG agreement remain separate requirements.
 pub closed spec fn classify_input_requires(
     classifier: &MimeClassifier,

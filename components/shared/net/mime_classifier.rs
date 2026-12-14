@@ -763,23 +763,21 @@ pub(crate) struct ByteMatcher {
 impl ByteMatcher {
     fn matches(&self, data: &[u8]) -> (result: Option<usize>)
         requires
-            self.pattern.len() > 0,
-            self.pattern.len() == self.mask.len(),
+            SpecRequires::byte_matches_requires(self, data@),
         ensures
             match result {
-                Some(r) => {
-                   ||| (data@ == self.pattern@) && (r as int == self.pattern@.len())
-                   ||| SpecByteMatcher::is_match_result(data@, self.pattern@, self.mask@, self.leading_ignore@.to_set(), r as int)
-                } 
-                None => {
-                    &&& !(data@ == self.pattern@) 
-                    &&& !SpecByteMatcher::pattern_matching_success(data@, self.pattern@, self.mask@, self.leading_ignore@.to_set())
-                }
+                Some(r) => SpecByteMatcher::is_match_result(
+                    data@, self.pattern@, self.mask@, self.leading_ignore@.to_set(), r as int,
+                ),
+                None => !SpecByteMatcher::pattern_matching_success(
+                    data@, self.pattern@, self.mask@, self.leading_ignore@.to_set(),
+                ),
             }
     {
         if data.len() < self.pattern.len() {
             None
         } else if data == self.pattern {
+            assert(data@ == self.pattern@);
             Some(self.pattern.len())
         } else {
             broadcast use SpecByteMatcher::position_not_found_implies_no_pattern_matching;
