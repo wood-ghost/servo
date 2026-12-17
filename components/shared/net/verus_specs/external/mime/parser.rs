@@ -10,15 +10,15 @@
 
 use verus_state_machines_macros::{case_on_next, state_machine};
 use vstd::prelude::*;
+use vstd::utf8::{encode_scalar, encode_utf8};
 
 use super::http_quoted_string::{
-    collect_http_quoted_string, collect_http_quoted_string_properties,
+    QuotedStringError, collect_http_quoted_string, collect_http_quoted_string_properties,
 };
 use super::mime::{MimeView, essence_str_view};
 use super::utils::{
     ascii_lowercase, collect_code_points, is_http_quoted_string_token_code_point,
-    is_http_token_code_point, is_http_whitespace, remove_http_whitespace,
-    remove_trailing_http_whitespace,
+    is_http_token_code_point, is_http_whitespace, remove_trailing_http_whitespace,
 };
 
 verus! {
@@ -99,12 +99,47 @@ pub open spec fn mime_parse_plain_view(input: Seq<char>) -> MimeView
     MimeView { type_, subtype, suffix, params: Seq::empty() }
 }
 
+// mime 0.3.17 wraps these internal errors in its public FromStrError.
+// https://docs.rs/mime/0.3.17/src/mime/parse.rs.html#10-19
+pub ghost enum MimeParseError {
+    MissingSlash,
+    MissingEqual,
+    MissingQuote,
+    InvalidToken { pos: nat, byte: u8 },
+}
+
+// The automata index chars, but mime reports the offset and value of the first
+// rejected byte in the original UTF-8 input.
+pub open spec fn mime_invalid_token(input: Seq<char>, position: int) -> MimeParseError
+    recommends 0 <= position < input.len(),
+{
+    MimeParseError::InvalidToken {
+        pos: encode_utf8(input.subrange(0, position)).len(),
+        byte: encode_scalar(input[position] as u32)[0],
+    }
+}
+
+// Type and subtype validation happens after collection. Locate the first bad
+// character for the diagnostic without changing where collection stops.
+pub open spec fn mime_component_error(input: Seq<char>, start: int) -> MimeParseError
+    recommends 0 <= start <= input.len(),
+{
+    let (_, pos) = collect_code_points(input, start, |c: char| is_http_token_code_point(c));
+    if pos < input.len() {
+        mime_invalid_token(input, pos)
+    } else {
+        // Only type validation can fail at EOF without an invalid byte.
+        MimeParseError::MissingSlash
+    }
+}
+
 pub ghost enum MimeParseState {
     Init,
-    HttpWhitespaceRemoved,
+    LeadingWhitespaceChecked,
     TypeCollected,
     AwaitingSubtype,
     SubtypeCollected,
+    SubtypeTrailingWhitespaceChecked,
     SubtypeValidated,
     AwaitingParameters,
     LoopHead,
@@ -118,7 +153,7 @@ pub ghost enum MimeParseState {
     UnquotedParameterValueCollected,
     UnquotedParameterValueTrimmed,
     Done,
-    Failure,
+    Failure(MimeParseError),
 }
 
 // https://mimesniff.spec.whatwg.org/#parsing-a-mime-type
@@ -150,13 +185,17 @@ state_machine! {
             }
         }
 
-        // 1. Remove any leading and trailing HTTP whitespace from input. 
+        // 1. WHATWG: Remove any leading and trailing HTTP whitespace from input.
+        // 1. mime: Parse the input without trimming it. Reject leading HTTP whitespace.
         transition! {
-            remove_whitespace() {
+            check_leading_whitespace() {
                 require(pre.state == MimeParseState::Init);
 
-                update input = remove_http_whitespace(pre.input);
-                update state = MimeParseState::HttpWhitespaceRemoved;
+                if pre.input.len() > 0 && is_http_whitespace(pre.input[0]) {
+                    update state = MimeParseState::Failure(mime_invalid_token(pre.input, 0));
+                } else {
+                    update state = MimeParseState::LeadingWhitespaceChecked;
+                }
             }
         }
 
@@ -164,7 +203,7 @@ state_machine! {
         // 3. Let type be the result of collecting a sequence of code points that are not U+002F (/) from input, given position.
         transition! {
             collect_type() {
-                require(pre.state == MimeParseState::HttpWhitespaceRemoved);
+                require(pre.state == MimeParseState::LeadingWhitespaceChecked);
 
                 let (type_, position) = collect_code_points(
                     pre.input, 
@@ -188,10 +227,10 @@ state_machine! {
 
                 // 4. If type is the empty string or does not solely contain HTTP token code points, then return failure.
                 if !valid_type {
-                    update state = MimeParseState::Failure;
+                    update state = MimeParseState::Failure(mime_component_error(pre.input, 0));
                 // 5. If position is past the end of input, then return failure. 
                 } else if pre.position >= pre.input.len() {
-                    update state = MimeParseState::Failure;
+                    update state = MimeParseState::Failure(MimeParseError::MissingSlash);
                 } else {
                     // 6. Advance position by 1. (This skips past U+002F (/).)
                     update position = pre.position + 1;
@@ -217,21 +256,37 @@ state_machine! {
             }
         }
 
+        // 8. WHATWG: Remove any trailing HTTP whitespace from subtype.
+        // 8. mime: Reject trailing HTTP whitespace with InvalidToken.
         transition! {
-            trim_and_validate_subtype() {
+            check_subtype_trailing_whitespace() {
                 require(pre.state == MimeParseState::SubtypeCollected);
 
-                // 8. Remove any trailing HTTP whitespace from subtype.
-                let subtype = remove_trailing_http_whitespace(pre.subtype);
-                let valid_subtype = subtype.len() > 0
-                    && (forall|i: int| #![auto] 0 <= i < subtype.len()
-                        ==> is_http_token_code_point(subtype[i]));
+                if pre.subtype.len() > 0 && is_http_whitespace(pre.subtype.last()) {
+                    // Report the first invalid byte, even if it precedes the trailing whitespace.
+                    update state = MimeParseState::Failure(mime_component_error(
+                        pre.input, pre.type_.len() as int + 1,
+                    ));
+                } else {
+                    update state = MimeParseState::SubtypeTrailingWhitespaceChecked;
+                }
+            }
+        }
 
-                update subtype = subtype;
+        // 9. If subtype is the empty string or does not solely contain HTTP token code points, then return failure.
+        // 9. mime: Allow an empty subtype only at EOF.
+        transition! {
+            validate_subtype() {
+                require(pre.state == MimeParseState::SubtypeTrailingWhitespaceChecked);
 
-                // 9. If subtype is the empty string or does not solely contain HTTP token code points, then return failure.
+                let valid_subtype = (pre.subtype.len() == 0 ==> pre.position == pre.input.len())
+                    && (forall|i: int| #![auto] 0 <= i < pre.subtype.len()
+                        ==> is_http_token_code_point(pre.subtype[i]));
+
                 if !valid_subtype {
-                    update state = MimeParseState::Failure;
+                    update state = MimeParseState::Failure(mime_component_error(
+                        pre.input, pre.type_.len() as int + 1,
+                    ));
                 } else {
                     update state = MimeParseState::SubtypeValidated;
                 }
@@ -386,15 +441,18 @@ state_machine! {
                                 pre.input, after_quote, |c: char| c == '\u{0020}',
                             );
                             if position < pre.input.len() && pre.input[position] != '\u{003B}' {
-                                update state = MimeParseState::Failure;
+                                update state = MimeParseState::Failure(mime_invalid_token(pre.input, position));
                             } else {
                                 update parameter_value = parameter_value;
                                 update position = position;
                                 update state = MimeParseState::QuotedParameterValueCollected;
                             }
                         },
-                        Err(_) => {
-                            update state = MimeParseState::Failure;
+                        Err(QuotedStringError::MissingQuote) => {
+                            update state = MimeParseState::Failure(MimeParseError::MissingQuote);
+                        },
+                        Err(QuotedStringError::InvalidToken(invalid_at)) => {
+                            update state = MimeParseState::Failure(mime_invalid_token(pre.input, invalid_at));
                         },
                     }
                 } else {
@@ -478,7 +536,7 @@ state_machine! {
         pub fn before_type_collection(&self) -> bool {
             (
                 self.state == MimeParseState::Init
-                || self.state == MimeParseState::HttpWhitespaceRemoved
+                || self.state == MimeParseState::LeadingWhitespaceChecked
             ) ==> (
                 self.type_ == Seq::<char>::empty()
                 && self.subtype == Seq::<char>::empty()
@@ -502,15 +560,16 @@ state_machine! {
         pub fn parameters_empty_after_subtype_collection(&self) -> bool {
             (
                 self.state == MimeParseState::SubtypeCollected
+                || self.state == MimeParseState::SubtypeTrailingWhitespaceChecked
                 || self.state == MimeParseState::SubtypeValidated
                 || self.state == MimeParseState::AwaitingParameters
             ) ==> self.parameters == Seq::<(Seq<char>, Seq<char>)>::empty()
         }
 
         #[invariant]
-        pub fn validated_subtype_is_nonempty_token(&self) -> bool {
+        pub fn validated_subtype_is_token_or_empty_at_eof(&self) -> bool {
             self.state == MimeParseState::SubtypeValidated ==> (
-                self.subtype.len() > 0
+                (self.subtype.len() == 0 ==> self.position == self.input.len())
                 && (forall|i: int| #![auto] 0 <= i < self.subtype.len()
                     ==> is_http_token_code_point(self.subtype[i]))
             )
@@ -546,8 +605,8 @@ state_machine! {
         #[inductive(initialize)]
         fn initialize_inductive(post: Self, input: Seq<char>) {}
 
-        #[inductive(remove_whitespace)]
-        fn remove_whitespace_inductive(pre: Self, post: Self) {}
+        #[inductive(check_leading_whitespace)]
+        fn check_leading_whitespace_inductive(pre: Self, post: Self) {}
 
         #[inductive(collect_type)]
         fn collect_type_inductive(pre: Self, post: Self) {
@@ -564,8 +623,11 @@ state_machine! {
             );
         }
 
-        #[inductive(trim_and_validate_subtype)]
-        fn trim_and_validate_subtype_inductive(pre: Self, post: Self) {}
+        #[inductive(check_subtype_trailing_whitespace)]
+        fn check_subtype_trailing_whitespace_inductive(pre: Self, post: Self) {}
+
+        #[inductive(validate_subtype)]
+        fn validate_subtype_inductive(pre: Self, post: Self) {}
 
         #[inductive(create_mime_record)]
         fn create_mime_record_inductive(pre: Self, post: Self) {}
@@ -648,7 +710,7 @@ pub proof fn mime_parse_initialize_properties(
 }
 
 pub open spec fn mime_parse_terminal(state: MimeParseState) -> bool {
-    state == MimeParseState::Done || state == MimeParseState::Failure
+    state is Done || state is Failure
 }
 
 // Select a successor using the DSL's transition relation. Existence, uniqueness,
@@ -665,11 +727,12 @@ pub open spec fn mime_parse_step(pre: mime_parse_automaton::State) -> mime_parse
 // LoopHead can restart the parameter phases only by advancing the cursor.
 pub open spec fn mime_parse_phase_rank(state: MimeParseState) -> nat {
     match state {
-        MimeParseState::Init => 17,
-        MimeParseState::HttpWhitespaceRemoved => 16,
-        MimeParseState::TypeCollected => 15,
-        MimeParseState::AwaitingSubtype => 14,
-        MimeParseState::SubtypeCollected => 13,
+        MimeParseState::Init => 18,
+        MimeParseState::LeadingWhitespaceChecked => 17,
+        MimeParseState::TypeCollected => 16,
+        MimeParseState::AwaitingSubtype => 15,
+        MimeParseState::SubtypeCollected => 14,
+        MimeParseState::SubtypeTrailingWhitespaceChecked => 13,
         MimeParseState::SubtypeValidated => 12,
         MimeParseState::AwaitingParameters => 11,
         MimeParseState::SemicolonSkipped => 10,
@@ -694,11 +757,11 @@ pub proof fn mime_parse_next_exists(pre: mime_parse_automaton::State) -> (post: 
 {
     match pre.state {
         MimeParseState::Init => {
-            let post = mime_parse_automaton::take_step::remove_whitespace(pre);
-            mime_parse_automaton::show::remove_whitespace(pre, post);
+            let post = mime_parse_automaton::take_step::check_leading_whitespace(pre);
+            mime_parse_automaton::show::check_leading_whitespace(pre, post);
             post
         },
-        MimeParseState::HttpWhitespaceRemoved => {
+        MimeParseState::LeadingWhitespaceChecked => {
             let post = mime_parse_automaton::take_step::collect_type(pre);
             mime_parse_automaton::show::collect_type(pre, post);
             post
@@ -714,8 +777,13 @@ pub proof fn mime_parse_next_exists(pre: mime_parse_automaton::State) -> (post: 
             post
         },
         MimeParseState::SubtypeCollected => {
-            let post = mime_parse_automaton::take_step::trim_and_validate_subtype(pre);
-            mime_parse_automaton::show::trim_and_validate_subtype(pre, post);
+            let post = mime_parse_automaton::take_step::check_subtype_trailing_whitespace(pre);
+            mime_parse_automaton::show::check_subtype_trailing_whitespace(pre, post);
+            post
+        },
+        MimeParseState::SubtypeTrailingWhitespaceChecked => {
+            let post = mime_parse_automaton::take_step::validate_subtype(pre);
+            mime_parse_automaton::show::validate_subtype(pre, post);
             post
         },
         MimeParseState::SubtypeValidated => {
@@ -798,15 +866,13 @@ pub proof fn mime_parse_next_properties(
         post.invariant(),
         !mime_parse_terminal(pre.state),
         post.state != MimeParseState::Init,
-        pre.state != MimeParseState::Init ==> {
-            &&& post.input == pre.input
-            &&& pre.position <= post.position
-            &&& pre.position == post.position ==>
-                mime_parse_phase_rank(post.state) < mime_parse_phase_rank(pre.state)
-        },
+        post.input == pre.input,
+        pre.position <= post.position,
+        pre.position == post.position ==>
+            mime_parse_phase_rank(post.state) < mime_parse_phase_rank(pre.state),
 {
     case_on_next! { pre, post, mime_parse_automaton => {
-        remove_whitespace() => {}
+        check_leading_whitespace() => {}
         collect_type() => {
             collect_code_points_position_bounds(pre.input, 0, |c: char| c != '\u{002F}');
         }
@@ -814,7 +880,8 @@ pub proof fn mime_parse_next_properties(
         collect_subtype() => {
             collect_code_points_position_bounds(pre.input, pre.position, |c: char| c != '\u{003B}');
         }
-        trim_and_validate_subtype() => {}
+        check_subtype_trailing_whitespace() => {}
+        validate_subtype() => {}
         create_mime_record() => {}
         enter_loop() => {}
         check_loop_continuation() => {}
@@ -863,7 +930,7 @@ pub broadcast proof fn mime_parse_step_correct(pre: mime_parse_automaton::State)
         mime_parse_automaton::State::next(pre, #[trigger] mime_parse_step(pre)),
         mime_parse_step(pre).invariant(),
         mime_parse_step(pre).state != MimeParseState::Init,
-        pre.state != MimeParseState::Init ==> {
+        {
             let post = mime_parse_step(pre);
             &&& post.input == pre.input
             &&& pre.position <= post.position
@@ -876,11 +943,9 @@ pub broadcast proof fn mime_parse_step_correct(pre: mime_parse_automaton::State)
     mime_parse_next_properties(pre, post);
 }
 
-// The first measure component handles the one-time input trimming. Afterwards,
-// input is fixed and either the cursor advances or the phase rank decreases.
+// Every step preserves the input and either advances the cursor or decreases the phase rank.
 pub open spec fn mime_parse_run(pre: mime_parse_automaton::State) -> mime_parse_automaton::State
     decreases
-        (if pre.state == MimeParseState::Init { 1nat } else { 0nat }),
         pre.input.len() - pre.position,
         mime_parse_phase_rank(pre.state),
 {
@@ -950,7 +1015,6 @@ pub proof fn mime_parse_run_trace(pre: mime_parse_automaton::State) -> (trace: S
         trace.last().invariant(),
         mime_parse_terminal(trace.last().state),
     decreases
-        (if pre.state == MimeParseState::Init { 1nat } else { 0nat }),
         pre.input.len() - pre.position,
         mime_parse_phase_rank(pre.state),
 {
@@ -1027,10 +1091,10 @@ pub broadcast proof fn lemma_mime_parse_plain(input: Seq<char>)
     let slash = input.index_of('/');
     collect_code_points_range(input, 0, slash, |c: char| c != '/');
     collect_code_points_range(input, slash + 1, input.len() as int, |c: char| c != ';');
-    // assert(remove_http_whitespace(input) == input);
     let initial = mime_parse_automaton::take_step::initialize(input);
     mime_parse_initialize_properties(input, initial);
     let s = mime_parse_run_one_step(initial);
+    let s = mime_parse_run_one_step(s);
     let s = mime_parse_run_one_step(s);
     let s = mime_parse_run_one_step(s);
     let s = mime_parse_run_one_step(s);
@@ -1183,22 +1247,21 @@ pub open spec fn parameter_result(
     }
 }
 
-// Once trimming is complete, every step preserves input and cannot return to Init.
-pub proof fn input_preserved_after_trimming(
+// Every step preserves input and cannot return to Init.
+pub proof fn mime_parse_input_preserved(
     pre: mime_parse_automaton::State,
     post: mime_parse_automaton::State,
 )
-    requires
-        mime_parse_automaton::State::next(pre, post),
-        pre.state != MimeParseState::Init,
+    requires mime_parse_automaton::State::next(pre, post),
     ensures post.input == pre.input, post.state != MimeParseState::Init,
 {
     case_on_next! { pre, post, mime_parse_automaton => {
-        remove_whitespace() => {}
+        check_leading_whitespace() => {}
         collect_type() => {}
         validate_type_and_skip_slash() => {}
         collect_subtype() => {}
-        trim_and_validate_subtype() => {}
+        check_subtype_trailing_whitespace() => {}
+        validate_subtype() => {}
         create_mime_record() => {}
         enter_loop() => {}
         check_loop_continuation() => {}
@@ -1223,11 +1286,12 @@ pub proof fn done_is_terminal(
 {
     if mime_parse_automaton::State::next(pre, post) {
         case_on_next! { pre, post, mime_parse_automaton => {
-            remove_whitespace() => {}
+            check_leading_whitespace() => {}
             collect_type() => {}
             validate_type_and_skip_slash() => {}
             collect_subtype() => {}
-            trim_and_validate_subtype() => {}
+            check_subtype_trailing_whitespace() => {}
+            validate_subtype() => {}
             create_mime_record() => {}
             enter_loop() => {}
             check_loop_continuation() => {}
@@ -1249,16 +1313,17 @@ pub proof fn failure_is_terminal(
     pre: mime_parse_automaton::State,
     post: mime_parse_automaton::State,
 )
-    requires pre.state == MimeParseState::Failure,
+    requires pre.state is Failure,
     ensures !mime_parse_automaton::State::next(pre, post),
 {
     if mime_parse_automaton::State::next(pre, post) {
         case_on_next! { pre, post, mime_parse_automaton => {
-            remove_whitespace() => {}
+            check_leading_whitespace() => {}
             collect_type() => {}
             validate_type_and_skip_slash() => {}
             collect_subtype() => {}
-            trim_and_validate_subtype() => {}
+            check_subtype_trailing_whitespace() => {}
+            validate_subtype() => {}
             create_mime_record() => {}
             enter_loop() => {}
             check_loop_continuation() => {}

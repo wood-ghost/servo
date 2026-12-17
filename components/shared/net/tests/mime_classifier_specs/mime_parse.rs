@@ -1118,11 +1118,12 @@ test_verify_one_file! {
     } => Ok(())
 }
 
-// FIXME (fidelity, step 9): mime 0.3.17 accepts an empty subtype at EOF.
+// Step 9: mime 0.3.17 accepts an empty subtype only at EOF.
 // This is outside the sufficient success domain of mime_parse_plain_input.
 test_verify_one_file! {
     #[test] parse_empty_subtype_at_eof verus_code! {
         use vstd::prelude::*;
+        use vstd::utf8::{is_ascii_chars_encode_utf8, leading_byte_width_1};
         use crate::mime_api::*;
 
         fn test() {
@@ -1153,6 +1154,23 @@ test_verify_one_file! {
                 Ok(mt) => view(&mt) == expected,
                 Err(_) => false,
             });
+        }
+
+        proof fn reject_empty_subtype_before_semicolon(input: Seq<char>)
+            requires input == "text/;"@ || input == "text/;foo=bar"@,
+            ensures mime_parse_final_state(input).state == MimeParseState::Failure(
+                MimeParseError::InvalidToken { pos: 5, byte: b';' },
+            ),
+        {
+            broadcast use mime_parse_step_correct;
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            reveal_with_fuel(mime_parse_run, 7);
+            reveal_with_fuel(collect_code_points, 5);
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            is_ascii_chars_encode_utf8(input.subrange(0, 5));
+            assert(leading_byte_width_1(0x3B) == b';') by (bit_vector);
         }
     } => Ok(())
 }

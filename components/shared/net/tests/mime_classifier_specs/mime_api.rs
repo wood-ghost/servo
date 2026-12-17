@@ -18,7 +18,7 @@ test_verify_one_file! {
     #[test] from_str_spec_matches_native_result verus_code! {
         use std::str::FromStr;
         use vstd::prelude::*;
-        use crate::mime_api::{FromStrSpec, view};
+        use crate::mime_api::{FromStrSpec, error_view, view};
 
         broadcast use crate::mime_api::lemma_spec_from_str_matches_result;
 
@@ -29,7 +29,7 @@ test_verify_one_file! {
             let ghost modeled = mime::Mime::from_str_spec(input@);
             assert(match (actual, modeled) {
                 (Ok(native), Ok(modeled_value)) => view(&native) == view(&modeled_value),
-                (Err(_), Err(_)) => true,
+                (Err(native), Err(modeled_error)) => error_view(&native) == error_view(&modeled_error),
                 _ => false,
             });
         }

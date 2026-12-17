@@ -14,7 +14,7 @@ use vstd::std_specs::iter::IteratorSpec;
 // use super::constants::*; // Used by the commented-out literal-specific contract.
 use super::name::name_identity;
 use super::parser::{
-    MimeParseState, mime_parse_done_view, mime_parse_final_state, mime_parse_requires,
+    MimeParseError, MimeParseState, mime_parse_done_view, mime_parse_final_state, mime_parse_requires,
 };
 use super::utils::ascii_lowercase;
 
@@ -199,6 +199,10 @@ pub trait ExFromStr: Sized {
 #[verifier::external_body]
 pub struct ExFromStrError(::mime::FromStrError);
 
+/// Abstract the private `FromStrError::inner` field. Its correspondence to the
+/// model below is part of the trusted external FromStr contract.
+pub uninterp spec fn error_view(error: &::mime::FromStrError) -> MimeParseError;
+
 impl FromStrSpecImpl for Mime {
     open spec fn from_str_requires(input: Seq<char>) -> bool {
         mime_parse_requires(input)
@@ -209,12 +213,11 @@ impl FromStrSpecImpl for Mime {
         result: Result<Mime, <Mime as FromStr>::Err>,
     ) -> bool {
         // Successful parsing does not imply essence == input: case and parameters can differ.
-        // The external call is related to the parser's terminal outcome. Error
-        // payloads remain abstract, and a nonterminal state is not a parse failure.
+        // Relate the external result to the corresponding terminal state's payload.
         let final_state = mime_parse_final_state(input);
         match (final_state.state, result) {
             (MimeParseState::Done, Ok(mt)) => view(&mt) == mime_parse_done_view(final_state),
-            (MimeParseState::Failure, Err(_)) => true,
+            (MimeParseState::Failure(expected), Err(e)) => error_view(&e) == expected,
             _ => false,
         }
     }
@@ -229,7 +232,7 @@ impl FromStrSpecImpl for Mime {
 }
 
 /// An existing contract result witnesses that the spec choice is valid.
-/// Successful results agree through MimeView; error payloads remain abstract.
+/// Results agree through their MIME or parse-error views.
 pub broadcast proof fn lemma_spec_from_str_matches_result(
     input: Seq<char>,
     actual: Result<Mime, <Mime as FromStr>::Err>,
@@ -241,7 +244,7 @@ pub broadcast proof fn lemma_spec_from_str_matches_result(
         <Mime as FromStrSpec>::from_str_ensures(input, <Mime as FromStrSpec>::from_str_spec(input)),
         match (actual, <Mime as FromStrSpec>::from_str_spec(input)) {
             (Ok(native), Ok(modeled)) => view(&native) == view(&modeled),
-            (Err(_), Err(_)) => true,
+            (Err(native), Err(modeled)) => error_view(&native) == error_view(&modeled),
             _ => false,
         },
 {}

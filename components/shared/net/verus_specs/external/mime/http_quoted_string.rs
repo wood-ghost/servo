@@ -24,7 +24,8 @@ verus! {
 
 pub ghost enum QuotedStringError {
     MissingQuote,
-    InvalidToken,
+    // Character index in the full input; the parent converts it to a UTF-8 byte offset.
+    InvalidToken(int),
 }
 
 // https://fetch.spec.whatwg.org/#collect-an-http-quoted-string
@@ -50,7 +51,7 @@ pub open spec fn collect_http_quoted_string(
             http_quoted_string_complete_trace(input, position, trace);
         http_quoted_string_output(trace.last(), extract_value)
     } else {
-        Err(QuotedStringError::InvalidToken)
+        Err(QuotedStringError::InvalidToken(position))
     }
 }
 
@@ -544,7 +545,7 @@ pub open spec fn http_quoted_string_output(
             final_state.position,
         )),
         HttpQuotedStringState::MissingQuote => Err(QuotedStringError::MissingQuote),
-        _ => Err(QuotedStringError::InvalidToken),
+        _ => Err(QuotedStringError::InvalidToken(final_state.position)),
     }
 }
 
@@ -562,7 +563,9 @@ pub proof fn collect_http_quoted_string_properties(
             ),
         match collect_http_quoted_string(input, position, extract_value) {
             Ok((_, end)) => position < end <= input.len(),
-            Err(_) => true,
+            Err(QuotedStringError::InvalidToken(i)) =>
+                position < i < input.len() && !is_rust_quoted_value_char(input[i]),
+            Err(QuotedStringError::MissingQuote) => true,
         },
 {
     let initial = http_quoted_string_initial_state(input, position);
