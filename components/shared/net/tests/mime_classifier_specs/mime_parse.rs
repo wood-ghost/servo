@@ -312,6 +312,9 @@ test_verify_one_file! {
             assert(s.subtype =~= seq!['h', 't', 'm', 'l']);
             assert(s.position == 9);
             let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::SubtypeTrailingWhitespaceChecked);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::SubtypeValidated);
             let s = mime_parse_run_one_step(s);
             let result = mime_parse_run_one_step(s);
             assert(result.state == MimeParseState::Done);
@@ -406,6 +409,7 @@ test_verify_one_file! {
                 || s.subtype == seq!['S', 'V', 'G', '+', 'X', 'M', 'L']);
             let s = mime_parse_run_one_step(s);
             let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
             let result = mime_parse_run_one_step(s);
             assert(result.state == MimeParseState::Done);
             assert(result.type_ =~= seq!['i', 'm', 'a', 'g', 'e']);
@@ -435,18 +439,29 @@ test_verify_one_file! {
 test_verify_one_file! {
     #[test] model_mime_parse_final_state_failures verus_code! {
         use vstd::prelude::*;
+        use vstd::utf8::{is_ascii_chars_encode_utf8, leading_byte_width_1, leading_byte_width_2};
         use crate::mime_api::{
-            mime_parse_automaton, MimeParseState, collect_code_points, mime_parse_final_state,
-            mime_parse_initialize_properties, mime_parse_run, mime_parse_run_one_step,
+            mime_parse_automaton, MimeParseError, MimeParseState, collect_code_points,
+            collect_code_points_range, is_http_token_code_point, is_http_whitespace,
+            mime_invalid_token, mime_parse_final_state, mime_parse_initialize_properties,
+            mime_parse_run, mime_parse_run_one_step,
         };
 
         proof fn check_failure(input: Seq<char>)
             requires input == seq![] || input == seq!['t', 'e', 'x', 't']
-                || input == seq!['/', 'h', 't', 'm', 'l'],
-            ensures mime_parse_final_state(input).state == MimeParseState::Failure,
+                || input == seq!['/', 'h', 't', 'm', 'l']
+                || (input.len() > 0 && is_http_whitespace(input[0])),
+            ensures mime_parse_final_state(input).state == MimeParseState::Failure(
+                if input.len() == 0 || input == seq!['t', 'e', 'x', 't'] {
+                    MimeParseError::MissingSlash
+                } else {
+                    mime_invalid_token(input, 0)
+                },
+            ),
         {
             hide(mime_parse_run);
-            reveal_with_fuel(collect_code_points, 12);
+            hide(mime_invalid_token);
+            reveal_with_fuel(collect_code_points, 5);
             reveal(mime_parse_automaton::State::next);
             reveal(mime_parse_automaton::State::next_by);
             let initial = mime_parse_automaton::take_step::initialize(input);
@@ -454,13 +469,174 @@ test_verify_one_file! {
             let s = mime_parse_run_one_step(initial);
             let s = mime_parse_run_one_step(s);
             let result = mime_parse_run_one_step(s);
-            assert(result.state == MimeParseState::Failure);
+            assert(result.state is Failure);
         }
 
         proof fn test() {
             check_failure(seq![]);
             check_failure(seq!['t', 'e', 'x', 't']);
             check_failure(seq!['/', 'h', 't', 'm', 'l']);
+            check_failure(" text/html"@);
+            check_failure("\ttext/html"@);
+            check_failure("\ntext/html"@);
+            check_failure("\rtext/html"@);
+        }
+
+        // The first non-token byte takes precedence over a later delimiter or EOF.
+        proof fn invalid_token(input: Seq<char>)
+            requires input == seq!['t', 'e', ' ', 'x', 't'] || input == seq!['t', '/', 'é']
+                || input == seq!['t', '/', 'é', ' '],
+            ensures mime_parse_final_state(input).state == MimeParseState::Failure(
+                MimeParseError::InvalidToken { pos: 2, byte: if input[2] == 'é' { 0xC3 } else { 0x20 } },
+            ),
+        {
+            hide(mime_parse_run);
+            hide(collect_code_points);
+            hide(mime_invalid_token);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            if input[2] == 'é' {
+                collect_code_points_range(input, 0, 1, |c: char| c != '/');
+                collect_code_points_range(input, 2, input.len() as int, |c: char| c != ';');
+                collect_code_points_range(input, 2, 2, |c: char| is_http_token_code_point(c));
+            } else {
+                collect_code_points_range(input, 0, 5, |c: char| c != '/');
+                collect_code_points_range(input, 0, 2, |c: char| is_http_token_code_point(c));
+            }
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            let s = mime_parse_run_one_step(initial);
+            let s = mime_parse_run_one_step(s);
+            if input[2] == ' ' {
+                assert(s.type_[2] == ' ');
+            }
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            if input[2] == 'é' {
+                assert(s.state == MimeParseState::SubtypeCollected);
+                assert(s.type_.len() == 1);
+                assert(s.subtype[0] == 'é');
+            }
+            let s = mime_parse_run_one_step(s);
+            if input[2] == 'é' && input.len() == 4 {
+                // The space triggers step 8, but the first invalid byte belongs to 'é'.
+                assert(s.state == MimeParseState::Failure(mime_invalid_token(input, 2)));
+            } else if input[2] == 'é' {
+                assert(s.state == MimeParseState::SubtypeTrailingWhitespaceChecked);
+            }
+            let result = mime_parse_run_one_step(s);
+            assert(result.state == MimeParseState::Failure(mime_invalid_token(input, 2)));
+            reveal(mime_invalid_token);
+            is_ascii_chars_encode_utf8(input.subrange(0, 2));
+            assert(leading_byte_width_1(0x20) == 0x20) by (bit_vector);
+            assert(leading_byte_width_2(0xE9) == 0xC3) by (bit_vector);
+        }
+
+        // A space after the subtype is invalid both at EOF and before a parameter.
+        proof fn trailing_subtype_whitespace(input: Seq<char>)
+            requires input == "text/html "@ || input == "text/html ;charset=gbk"@
+                || input == "text/html \t"@,
+            ensures mime_parse_final_state(input).state == MimeParseState::Failure(
+                MimeParseError::InvalidToken { pos: 9, byte: b' ' },
+            ),
+        {
+            hide(mime_parse_run);
+            hide(collect_code_points);
+            hide(mime_invalid_token);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            let end = if input == "text/html \t"@ { 11int } else { 10int };
+            collect_code_points_range(input, 0, 4, |c: char| c != '/');
+            collect_code_points_range(input, 5, end, |c: char| c != ';');
+            collect_code_points_range(input, 5, 9, |c: char| is_http_token_code_point(c));
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            let s = mime_parse_run_one_step(initial);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::SubtypeCollected);
+            let result = mime_parse_run_one_step(s);
+            assert(result.state == MimeParseState::Failure(mime_invalid_token(input, 9)));
+            reveal(mime_invalid_token);
+            is_ascii_chars_encode_utf8(input.subrange(0, 9));
+            assert(leading_byte_width_1(0x20) == b' ') by (bit_vector);
+        }
+    } => Ok(())
+}
+
+// Expected error kinds, byte offsets and byte values observed with mime 0.3.17.
+test_verify_one_file! {
+    #[test] model_mime_parse_final_state_parameter_errors verus_code! {
+        use vstd::prelude::*;
+        use vstd::utf8::{is_ascii_chars_encode_utf8, encode_utf8_push, leading_byte_width_1};
+        use crate::mime_api::*;
+
+        proof fn after_name(input: Seq<char>) -> (s: mime_parse_automaton::State)
+            requires
+                input.len() >= 6,
+                input.subrange(0, 6) =~= seq!['t', '/', 's', ';', 'a', '='],
+            ensures
+                s.invariant(), s.input == input, s.position == 5,
+                s.state == MimeParseState::ParameterNameLowercased,
+                s.parameter_name.len() == 1,
+                mime_parse_run(s) == mime_parse_final_state(input),
+        {
+            hide(mime_parse_run);
+            hide(mime_component_error);
+            hide(mime_invalid_token);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            reveal_with_fuel(collect_code_points, 2);
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            let s = mime_parse_run_one_step(initial);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            mime_parse_run_one_step(s)
+        }
+
+        proof fn quoted_error(input: Seq<char>)
+            requires
+                input == seq!['t', '/', 's', ';', 'a', '=', '"']
+                || input == seq!['t', '/', 's', ';', 'a', '=', '"', 'é', '\t', '"'],
+            ensures mime_parse_final_state(input).state == MimeParseState::Failure(
+                if input.len() == 7 { MimeParseError::MissingQuote }
+                else { MimeParseError::InvalidToken { pos: 9, byte: b'\t' } },
+            ),
+        {
+            hide(mime_parse_run);
+            hide(mime_component_error);
+            hide(mime_invalid_token);
+            hide(collect_code_points);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            let s = after_name(input);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::ReadyToParseParameterValue);
+            assert(s.position == 6);
+            collect_http_quoted_string_properties(input, 6, true);
+            reveal_with_fuel(http_quoted_string_trace_from, 7);
+            let result = mime_parse_run_one_step(s);
+            if input.len() == 10 {
+                // The TAB is character 8 but byte 9, after a two-byte scalar.
+                assert(result.state == MimeParseState::Failure(mime_invalid_token(input, 8)));
+                reveal(mime_invalid_token);
+                let prefix = input.subrange(0, 7);
+                is_ascii_chars_encode_utf8(prefix);
+                assert(input.subrange(0, 8) =~= prefix.push('é'));
+                encode_utf8_push(prefix, 'é');
+                assert(leading_byte_width_1(9) == b'\t') by (bit_vector);
+            }
         }
     } => Ok(())
 }
@@ -499,6 +675,8 @@ test_verify_one_file! {
             hide(mime_parse_run);
             hide(collect_code_points);
             hide(ascii_lowercase);
+            hide(crate::mime_api::mime_component_error);
+            hide(crate::mime_api::mime_invalid_token);
             reveal(mime_parse_automaton::State::next);
             reveal(mime_parse_automaton::State::next_by);
             assert(collect_code_points(sample_input(), 0, |c: char| c != '/')
@@ -528,6 +706,8 @@ test_verify_one_file! {
             assert(s.state == MimeParseState::SubtypeCollected);
             assert(s.position == 3);
             assert(s.subtype =~= seq!['s']);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::SubtypeTrailingWhitespaceChecked);
             let s = four_steps(s);
             assert(s.state == MimeParseState::SemicolonSkipped);
             assert(s.position == 4);
@@ -938,22 +1118,167 @@ test_verify_one_file! {
     } => Ok(())
 }
 
+// FIXME (fidelity, step 9): mime 0.3.17 accepts an empty subtype at EOF.
+// This is outside the sufficient success domain of mime_parse_plain_input.
+test_verify_one_file! {
+    #[test] parse_empty_subtype_at_eof verus_code! {
+        use vstd::prelude::*;
+        use crate::mime_api::*;
+
+        fn test() {
+            broadcast use mime_parse_step_correct;
+            let result = "text/".parse::<mime::Mime>();
+            let ghost input = "text/"@;
+            let ghost state = mime_parse_final_state(input);
+            let ghost expected = MimeView {
+                type_: "text"@,
+                subtype: ""@,
+                suffix: None,
+                params: seq![],
+            };
+            proof {
+                reveal(mime_parse_automaton::State::next);
+                reveal(mime_parse_automaton::State::next_by);
+                reveal_with_fuel(mime_parse_run, 9);
+                reveal_with_fuel(collect_code_points, 6);
+                let initial = mime_parse_automaton::take_step::initialize(input);
+                mime_parse_initialize_properties(input, initial);
+                assert(state.state == MimeParseState::Done);
+                assert(state.type_ =~= "text"@);
+                assert(state.subtype =~= ""@);
+                state.subtype.index_of_last_ensures('+');
+                assert(mime_parse_done_view(state) == expected);
+            }
+            assert(match result {
+                Ok(mt) => view(&mt) == expected,
+                Err(_) => false,
+            });
+        }
+    } => Ok(())
+}
+
+// Expected diagnostics observed with mime 0.3.17. Give each input its own
+// verification function so one failing assertion cannot mask the next case.
+macro_rules! parameter_error_cases {
+    ($suite:ident, $($case:ident: $input:literal => $expected:expr,)+) => {
+        test_verify_one_file! {
+            #[test] $suite verus_code! {
+                use vstd::prelude::*;
+                use vstd::utf8::{is_ascii_chars_encode_utf8, leading_byte_width_1, leading_byte_width_2};
+                use crate::mime_api::*;
+                use crate::mime_api::MimeParseError::{InvalidToken, MissingEqual};
+
+                // Connect each run to the opaque final state at the common "text/html;" prefix.
+                proof fn after_semicolon(input: Seq<char>) -> (s: mime_parse_automaton::State)
+                    requires
+                        input.len() >= 10,
+                        ext_equal(input.subrange(0, 10), seq!['t', 'e', 'x', 't', '/', 'h', 't', 'm', 'l', ';']),
+                    ensures
+                        s.invariant(), s.input == input, s.position == 10,
+                        s.state == MimeParseState::SemicolonSkipped,
+                        mime_parse_run(s) == mime_parse_final_state(input),
+                {
+                    hide(mime_parse_run);
+                    hide(collect_code_points);
+                    hide(mime_invalid_token);
+                    hide(mime_component_error);
+                    reveal(mime_parse_automaton::State::next);
+                    reveal(mime_parse_automaton::State::next_by);
+                    collect_code_points_range(input, 0, 4, |c: char| c != '/');
+                    collect_code_points_range(input, 5, 9, |c: char| c != ';');
+                    let initial = mime_parse_automaton::take_step::initialize(input);
+                    mime_parse_initialize_properties(input, initial);
+                    let s = mime_parse_run_one_step(initial);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    let s = mime_parse_run_one_step(s);
+                    mime_parse_run_one_step(s)
+                }
+
+                $(
+                    fn $case() {
+                        hide(collect_http_quoted_string);
+                        hide(mime_invalid_token);
+                        broadcast use mime_parse_step_correct;
+                        let result = $input.parse::<mime::Mime>();
+                        let ghost expected = $expected;
+                        let ghost input = $input@;
+                        // All test prefixes up to the offending byte are ASCII.
+                        proof {
+                            if let InvalidToken { pos, .. } = expected {
+                                let i = pos as int;
+                                assert(mime_invalid_token(input, i) == expected) by {
+                                    reveal(mime_invalid_token);
+                                    is_ascii_chars_encode_utf8(input.subrange(0, i));
+                                    let c = input[i] as u32;
+                                    if c == 0xE9 {
+                                        assert(leading_byte_width_2(0xE9) == 0xC3) by (bit_vector);
+                                    } else {
+                                        assert(leading_byte_width_1(c) == c as u8) by (bit_vector)
+                                            requires c < 128;
+                                    }
+                                }
+                            }
+                        }
+                        assert(mime_parse_final_state($input@).state == MimeParseState::Failure($expected)) by {
+                            reveal(mime_parse_automaton::State::next);
+                            reveal(mime_parse_automaton::State::next_by);
+                            // Unfold through the first parameter's value check. The
+                            // assertion still concerns the terminal result of the full run.
+                            reveal_with_fuel(mime_parse_run, 8);
+                            reveal_with_fuel(collect_code_points, 5);
+                            after_semicolon(input);
+                        }
+                        assert(match result {
+                            Err(e) => error_view(&e) == expected,
+                            Ok(_) => false,
+                        });
+                    }
+                )+
+            } => Ok(())
+        }
+    };
+}
+
+// FIXME (fidelity, steps 11.2–11.5): only SPACE may precede a nonempty token name.
+parameter_error_cases! {
+    rejects_invalid_parameter_names,
+    tab_after_semicolon: "text/html;\tfoo=bar" => InvalidToken { pos: 10, byte: b'\t' },
+    repeated_semicolon: "text/html;;" => InvalidToken { pos: 10, byte: b';' },
+    empty_name: "text/html;=bar" => InvalidToken { pos: 10, byte: b'=' },
+    space_before_equal: "text/html;foo =bar" => InvalidToken { pos: 13, byte: b' ' },
+}
+
 // FIXME: (fidelity, 2026-10-13): Rust rejects these incomplete parameters.
 // The automaton instead skips them and reaches Done (retaining bar=baz in the
 // last case). These assertions deliberately remain required to verify successfully.
-test_verify_one_file! {
-    #[test] rejects_incomplete_parameters verus_code! {
-        use vstd::prelude::*;
+parameter_error_cases! {
+    rejects_incomplete_parameters,
+    no_equal: "text/html;foo" => MissingEqual,
+    no_equal_before_semicolon: "text/html;foo;" => InvalidToken { pos: 13, byte: b';' },
+    empty_before_semicolon: "text/html;foo=;bar=baz" => InvalidToken { pos: 14, byte: b';' },
+}
 
-        fn test() {
-            let no_equal = "text/html;foo".parse::<mime::Mime>();
-            assert(no_equal.is_err());
-            let no_equal_before_semicolon = "text/html;foo;".parse::<mime::Mime>();
-            assert(no_equal_before_semicolon.is_err());
-            let empty_before_semicolon = "text/html;foo=;bar=baz".parse::<mime::Mime>();
-            assert(empty_before_semicolon.is_err());
-        }
-    } => Ok(())
+// FIXME (fidelity, step 11.9): unquoted values must be tokens. The first
+// rejected byte of 'é' is 0xC3 in UTF-8, not the scalar value 0xE9.
+parameter_error_cases! {
+    rejects_invalid_unquoted_values,
+    embedded_space: "text/html;foo=a b" => InvalidToken { pos: 15, byte: b' ' },
+    slash: "text/html;foo=a/b" => InvalidToken { pos: 15, byte: b'/' },
+    second_equal: "text/html;foo=a=b" => InvalidToken { pos: 15, byte: b'=' },
+    trailing_space: "text/html;foo=bar " => InvalidToken { pos: 17, byte: b' ' },
+    non_ascii: "text/html;foo=é" => InvalidToken { pos: 14, byte: 0xC3 },
+}
+
+// FIXME (fidelity): an invalid name takes precedence over MissingQuote.
+parameter_error_cases! {
+    rejects_invalid_name_before_unterminated_quote,
+    empty_name: r#"text/html;="abc"# => InvalidToken { pos: 10, byte: b'=' },
+    space_before_equal: r#"text/html;foo ="abc"# => InvalidToken { pos: 13, byte: b' ' },
 }
 
 // FIXME: (proof): The parse precondition and Err assertion fail; the FromStr
