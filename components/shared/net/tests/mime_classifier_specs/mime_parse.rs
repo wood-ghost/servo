@@ -585,9 +585,14 @@ test_verify_one_file! {
             hide(mime_parse_run);
             hide(mime_component_error);
             hide(mime_invalid_token);
+            hide(collect_code_points);
             reveal(mime_parse_automaton::State::next);
             reveal(mime_parse_automaton::State::next_by);
-            reveal_with_fuel(collect_code_points, 2);
+            collect_code_points_range(input, 0, 1, |c: char| c != '/');
+            collect_code_points_range(input, 2, 3, |c: char| c != ';');
+            collect_code_points_range(input, 4, 4, |c: char| c == ' ');
+            collect_code_points_range(input, 4, 5, |c: char| c != ';' && c != '=');
+            assert(input.subrange(4, 5).all(|c: char| is_http_token_code_point(c)));
             let initial = mime_parse_automaton::take_step::initialize(input);
             mime_parse_initialize_properties(input, initial);
             let s = mime_parse_run_one_step(initial);
@@ -647,7 +652,7 @@ test_verify_one_file! {
         broadcast use crate::mime_api::mime_parse_step_correct;
         use crate::mime_api::{
             mime_parse_automaton, MimeParseState, ascii_lowercase, collect_code_points,
-            is_http_whitespace, mime_parse_final_state,
+            collect_code_points_range, mime_parse_final_state,
             mime_parse_initialize_properties, mime_parse_run, mime_parse_run_one_step, mime_parse_step,
             mime_parse_terminal,
         };
@@ -671,6 +676,92 @@ test_verify_one_file! {
             mime_parse_run_one_step(s)
         }
 
+        // Step 11.2: skip the entire run of SPACE characters, including at EOF.
+        proof fn after_spaces(input: Seq<char>, start: int) -> (s: mime_parse_automaton::State)
+            requires
+                10 <= start <= input.len(),
+                input.subrange(0, 10) =~= seq!['t', 'e', 'x', 't', '/', 'h', 't', 'm', 'l', ';'],
+                forall|i: int| 10 <= i < start ==> input[i] == ' ',
+                start < input.len() ==> !crate::mime_api::is_http_whitespace(input[start]),
+            ensures
+                s.invariant(), s.input == input, s.position == start,
+                s.state == MimeParseState::ParameterSpacesSkipped,
+                s.parameters == Seq::empty(),
+                mime_parse_run(s) == mime_parse_final_state(input),
+        {
+            hide(mime_parse_run);
+            hide(collect_code_points);
+            hide(ascii_lowercase);
+            hide(crate::mime_api::mime_component_error);
+            hide(crate::mime_api::mime_invalid_token);
+            hide(crate::mime_api::collect_http_quoted_string);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            collect_code_points_range(input, 0, 4, |c: char| c != '/');
+            collect_code_points_range(input, 5, 9, |c: char| c != ';');
+            collect_code_points_range(input, 10, start, |c: char| c == ' ');
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            let s = four_steps(initial);
+            let s = four_steps(s);
+            let s = mime_parse_run_one_step(s);
+            mime_parse_run_one_step(s)
+        }
+
+        proof fn spaces_after_semicolon(input: Seq<char>)
+            requires input == "text/html;foo=bar"@ || input == "text/html;  foo=bar"@
+                || input == "text/html;"@ || input == "text/html;  "@ || input == "text/html;foo=bar;"@,
+            ensures
+                mime_parse_final_state(input).state == MimeParseState::Done,
+                mime_parse_final_state(input).parameters == if input == "text/html;"@ || input == "text/html;  "@ {
+                    seq![]
+                } else {
+                    seq![("foo"@, "bar"@)]
+                },
+        {
+            hide(mime_parse_run);
+            hide(collect_code_points);
+            hide(ascii_lowercase);
+            hide(crate::mime_api::mime_component_error);
+            hide(crate::mime_api::mime_invalid_token);
+            hide(crate::mime_api::collect_http_quoted_string);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            let start = if input.len() > 10 && input[10] == ' ' { 12int } else { 10int };
+            let end = input.len() as int;
+            let s = after_spaces(input, start);
+            if start == end {
+                collect_code_points_range(input, end, end, |c: char| c != ';' && c != '=');
+                crate::mime_api::lemma_ascii_lowercase_identity(input.subrange(end, end));
+                let result = four_steps(s);
+                assert(result.state == MimeParseState::Done);
+                return;
+            }
+            collect_code_points_range(input, start, start + 3, |c: char| c != ';' && c != '=');
+            let value_end = start + 7;
+            collect_code_points_range(input, start + 4, value_end, |c: char| c != ';');
+            assert(input.subrange(start, start + 3) =~= "foo"@);
+            crate::mime_api::lemma_ascii_lowercase_identity("foo"@);
+            assert(input.subrange(start + 4, value_end) =~= "bar"@);
+            let s = four_steps(s);
+            assert(s.state == MimeParseState::ReadyToParseParameterValue);
+            assert(s.parameter_name == "foo"@);
+            assert(s.position == start + 4);
+            let s = four_steps(s);
+            let result = if value_end < end {
+                // A semicolon after a nonempty value starts a new parameter, not an error.
+                assert(s.state == MimeParseState::SemicolonSkipped);
+                collect_code_points_range(input, end, end, |c: char| c == ' ');
+                collect_code_points_range(input, end, end, |c: char| c != ';' && c != '=');
+                crate::mime_api::lemma_ascii_lowercase_identity(input.subrange(end, end));
+                four_steps(s)
+            } else {
+                s
+            };
+            assert(result.state == MimeParseState::Done);
+            assert(result.parameters =~~= seq![("foo"@, "bar"@)]);
+        }
+
         proof fn test() {
             hide(mime_parse_run);
             hide(collect_code_points);
@@ -683,9 +774,9 @@ test_verify_one_file! {
                 =~~= (seq!['t'], 1int)) by (compute_only);
             assert(collect_code_points(sample_input(), 2, |c: char| c != ';')
                 =~~= (seq!['s'], 3int)) by (compute_only);
-            assert(collect_code_points(sample_input(), 4, |c: char| is_http_whitespace(c))
+            assert(collect_code_points(sample_input(), 4, |c: char| c == '\u{0020}')
                 =~~= (seq![], 4int)) by (compute_only);
-            assert(collect_code_points(sample_input(), 8, |c: char| is_http_whitespace(c))
+            assert(collect_code_points(sample_input(), 8, |c: char| c == '\u{0020}')
                 =~~= (seq![], 8int)) by (compute_only);
             assert(collect_code_points(sample_input(), 4, |c: char| c != ';' && c != '=')
                 =~~= (seq!['a'], 5int)) by (compute_only);
@@ -962,14 +1053,182 @@ test_verify_one_file! {
     } => Ok(())
 }
 
+// Shared proofs for the quoted-value clients below. Cursor offsets count chars,
+// including when the preceding parameter contains a multibyte UTF-8 scalar.
+const QUOTED_PARAMETER_PROOFS: &str = verus_code! {
+    use vstd::prelude::*;
+    use crate::mime_api::*;
+
+    proof fn html_parameters(input: Seq<char>) -> (s: mime_parse_automaton::State)
+        requires
+            input.len() >= 10,
+            input.subrange(0, 10) =~= seq!['t', 'e', 'x', 't', '/', 'h', 't', 'm', 'l', ';'],
+        ensures
+            s.invariant(), s.input == input, s.position == 9,
+            s.state == MimeParseState::LoopHead, s.parameters == seq![],
+            s.type_ == "text"@, s.subtype == "html"@,
+            mime_parse_run(s) == mime_parse_final_state(input),
+    {
+        hide(mime_parse_run);
+        hide(collect_code_points);
+        hide(mime_component_error);
+        hide(mime_invalid_token);
+        reveal(mime_parse_automaton::State::next);
+        reveal(mime_parse_automaton::State::next_by);
+        collect_code_points_range(input, 0, 4, |c: char| c != '/');
+        collect_code_points_range(input, 5, 9, |c: char| c != ';');
+        assert(ascii_lowercase(input.subrange(0, 4)) =~= "text"@);
+        assert(ascii_lowercase(input.subrange(5, 9)) =~= "html"@);
+        let initial = mime_parse_automaton::take_step::initialize(input);
+        mime_parse_initialize_properties(input, initial);
+        let s = mime_parse_run_one_step(initial);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        mime_parse_run_one_step(s)
+    }
+
+    proof fn before_quote(s: mime_parse_automaton::State, name: Seq<char>)
+        -> (post: mime_parse_automaton::State)
+        requires
+            s.invariant(), s.state == MimeParseState::LoopHead,
+            s.position + name.len() + 2 < s.input.len(),
+            s.input[s.position] == ';',
+            s.input.subrange(s.position + 1, s.position + 1 + name.len()) =~= name,
+            name.len() > 0, name.all(|c: char| is_http_token_code_point(c) && !('A' <= c && c <= 'Z')),
+            s.input[s.position + 1 + name.len()] == '=',
+            s.input[s.position + 2 + name.len()] == '"',
+        ensures
+            post.invariant(), post.input == s.input, post.position == s.position + name.len() + 2,
+            post.state == MimeParseState::ReadyToParseParameterValue, post.parameter_name == name,
+            post.type_ == s.type_, post.subtype == s.subtype, post.parameters == s.parameters,
+            mime_parse_run(post) == mime_parse_run(s),
+    {
+        hide(mime_parse_run);
+        hide(collect_code_points);
+        hide(mime_component_error);
+        hide(mime_invalid_token);
+        reveal(mime_parse_automaton::State::next);
+        reveal(mime_parse_automaton::State::next_by);
+        let start = s.position + 1;
+        assert(s.input[start] == name[0]);
+        assert forall|i: int| start <= i < start + name.len() implies
+            is_http_token_code_point(#[trigger] s.input[i]) by {
+            assert(s.input[i] == name[i - start]);
+        }
+        collect_code_points_range(s.input, start, start, |c: char| c == ' ');
+        collect_code_points_range(s.input, start, start + name.len(), |c: char| c != ';' && c != '=');
+        lemma_ascii_lowercase_identity(name);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        let s = mime_parse_run_one_step(s);
+        mime_parse_run_one_step(s)
+    }
+
+    // Scan the accepted prefix once, stopping just before the closing quote or bad character.
+    proof fn quoted_prefix(input: Seq<char>, quote: int, end: int)
+        -> (s: http_quoted_string_automaton::State)
+        requires
+            0 <= quote < end <= input.len(), input[quote] == '"',
+            forall|i: int| quote < i < end ==>
+                is_rust_quoted_value_char(#[trigger] input[i]) && input[i] != '"',
+        ensures
+            s.state == HttpQuotedStringState::ReadingValue, s.input == input,
+            s.position_start == quote, s.position == end, s.value == input.subrange(quote + 1, end),
+            collect_http_quoted_string(input, quote, true)
+                == http_quoted_string_output(http_quoted_string_trace_from(s).last(), true),
+        decreases end - quote,
+    {
+        // Check, append and advance take three transitions per character.
+        reveal_with_fuel(http_quoted_string_trace_from, 4);
+        if end == quote + 1 {
+            collect_http_quoted_string_properties(input, quote, true);
+            assert(input.subrange(quote + 1, end) =~= seq![]);
+            http_quoted_string_step(http_quoted_string_initial_state(input, quote))
+        } else {
+            let pre = quoted_prefix(input, quote, end - 1);
+            let ready = http_quoted_string_step(pre);
+            let appended = http_quoted_string_step(ready);
+            let s = http_quoted_string_step(appended);
+            assert(s.value =~= input.subrange(quote + 1, end));
+            s
+        }
+    }
+};
+
+const QUOTED_VALUE_SUCCESS: &str = verus_code! {
+    proof fn store_quoted(s: mime_parse_automaton::State, value: Seq<char>)
+        -> (post: mime_parse_automaton::State)
+        requires
+            s.invariant(), s.state == MimeParseState::ReadyToParseParameterValue,
+            s.parameter_name.len() > 0, s.parameter_name.all(|c: char| is_http_token_code_point(c)),
+            forall|i: int| 0 <= i < s.parameters.len() ==> (#[trigger] s.parameters[i]).0 != s.parameter_name,
+            value.len() > 0, value.all(|c: char| is_rust_quoted_value_char(c) && c != '"'),
+            s.position + value.len() + 2 <= s.input.len(),
+            s.input[s.position] == '"', s.input[s.position + value.len() + 1] == '"',
+            s.input.subrange(s.position + 1, s.position + 1 + value.len()) =~= value,
+            s.position + value.len() + 2 < s.input.len() ==> s.input[s.position + value.len() + 2] == ';',
+        ensures
+            post.invariant(), post.input == s.input, post.position == s.position + value.len() + 2,
+            post.state == MimeParseState::LoopHead, post.type_ == s.type_, post.subtype == s.subtype,
+            post.parameters == s.parameters.push((s.parameter_name, value)),
+            mime_parse_run(post) == mime_parse_run(s),
+    {
+        hide(mime_parse_run);
+        hide(mime_invalid_token);
+        hide(mime_component_error);
+        reveal(mime_parse_automaton::State::next);
+        reveal(mime_parse_automaton::State::next_by);
+        let end = s.position + value.len() + 2;
+        assert(collect_http_quoted_string(s.input, s.position, true) == Ok((value, end))) by {
+            assert forall|i: int| s.position < i < end - 1 implies
+                is_rust_quoted_value_char(#[trigger] s.input[i]) && s.input[i] != '"' by {
+                assert(s.input[i] == value[i - s.position - 1]);
+            }
+            quoted_prefix(s.input, s.position, end - 1);
+            reveal_with_fuel(http_quoted_string_trace_from, 4);
+        }
+        let collected = mime_parse_run_one_step(s);
+        assert(collected.state == MimeParseState::QuotedParameterValueCollected);
+        mime_parse_run_one_step(collected)
+    }
+
+    proof fn finish_html(s: mime_parse_automaton::State)
+        requires
+            s.invariant(), s.state == MimeParseState::LoopHead, s.position == s.input.len(),
+            s.type_ == "text"@, s.subtype == "html"@,
+        ensures
+            mime_parse_run(s).state == MimeParseState::Done,
+            mime_parse_done_view(mime_parse_run(s)) == (MimeView {
+                type_: "text"@, subtype: "html"@, suffix: None, params: s.parameters,
+            }),
+    {
+        hide(mime_parse_run);
+        reveal(mime_parse_automaton::State::next);
+        reveal(mime_parse_automaton::State::next_by);
+        let result = mime_parse_run_one_step(s);
+        result.subtype.index_of_last_ensures('+');
+    }
+};
+
 // FIXME: (fidelity, 2026-10-13): Rust retains this Unicode quoted value. The
 // automaton's parent value check rejects code points above U+00FF and drops foo.
 // Keep the Rust value and Ok(()) expectation for the later manual correction.
+// Step 11.10 now uses the same character predicate as the Rust quoted-value collector.
 test_verify_one_file! {
-    #[test] parse_unicode_quoted_value verus_code! {
-        use vstd::prelude::*;
-
+    #[test] parse_unicode_quoted_value &format!("{QUOTED_PARAMETER_PROOFS}{QUOTED_VALUE_SUCCESS}{}", verus_code! {
         fn test() {
+            proof {
+                let s = html_parameters(r#"text/html;foo="é🦀""#@);
+                let s = before_quote(s, "foo"@);
+                let s = store_quoted(s, "é🦀"@);
+                finish_html(s);
+            }
             let mime = r#"text/html;foo="é🦀""#.parse::<mime::Mime>().unwrap();
             let type_ = mime.type_().as_str();
             let subtype = mime.subtype().as_str();
@@ -982,16 +1241,23 @@ test_verify_one_file! {
             let ghost mime_view = crate::mime_api::view(&mime);
             assert(mime_view.params =~= seq![("foo"@, "é🦀"@)]);
         }
-    } => Ok(())
+    }) => Ok(())
 }
 
 // FIXME: (proof): Parse/unwrap requirements and both parameter values are unproved;
 // the general FromStr result relation is unfinished.
+// The proof now resumes at the semicolon after the multibyte value and checks both entries.
 test_verify_one_file! {
-    #[test] parse_parameter_after_unicode_value verus_code! {
-        use vstd::prelude::*;
-
+    #[test] parse_parameter_after_unicode_value &format!("{QUOTED_PARAMETER_PROOFS}{QUOTED_VALUE_SUCCESS}{}", verus_code! {
         fn test() {
+            proof {
+                let s = html_parameters(r#"text/html;pre="é";foo="ab""#@);
+                let s = before_quote(s, "pre"@);
+                let s = store_quoted(s, "é"@);
+                let s = before_quote(s, "foo"@);
+                let s = store_quoted(s, "ab"@);
+                finish_html(s);
+            }
             let mime = r#"text/html;pre="é";foo="ab""#.parse::<mime::Mime>().unwrap();
             let type_ = mime.type_().as_str();
             let subtype = mime.subtype().as_str();
@@ -1004,7 +1270,7 @@ test_verify_one_file! {
             let ghost mime_view = crate::mime_api::view(&mime);
             assert(mime_view.params =~= seq![("pre"@, "é"@), ("foo"@, "ab"@)]);
         }
-    } => Ok(())
+    }) => Ok(())
 }
 
 // FIXME: (fidelity, 2026-10-13): Rust retains both duplicate entries in order;
@@ -1035,11 +1301,62 @@ test_verify_one_file! {
 
 // FIXME: (fidelity, 2026-10-13): Rust retains ("foo", "") at EOF; the current
 // automaton reaches Done without storing that entry. Keep the Rust expectation.
+// Step 11.6 now stores the empty value before entering Done.
 test_verify_one_file! {
     #[test] parse_empty_unquoted_value_at_end verus_code! {
         use vstd::prelude::*;
+        use crate::mime_api::*;
+
+        proof fn empty_value_at_eof(input: Seq<char>)
+            requires input == "text/html;foo="@ || input == "text/html;FOO="@,
+            ensures
+                mime_parse_final_state(input).state == MimeParseState::Done,
+                mime_parse_done_view(mime_parse_final_state(input)) == (MimeView {
+                    type_: "text"@, subtype: "html"@, suffix: None,
+                    params: seq![("foo"@, ""@)],
+                }),
+        {
+            hide(mime_parse_run);
+            hide(collect_code_points);
+            hide(mime_component_error);
+            hide(mime_invalid_token);
+            hide(collect_http_quoted_string);
+            reveal(mime_parse_automaton::State::next);
+            reveal(mime_parse_automaton::State::next_by);
+            collect_code_points_range(input, 0, 4, |c: char| c != '/');
+            collect_code_points_range(input, 5, 9, |c: char| c != ';');
+            collect_code_points_range(input, 10, 10, |c: char| c == ' ');
+            collect_code_points_range(input, 10, 13, |c: char| c != ';' && c != '=');
+            assert(ascii_lowercase(input.subrange(0, 4)) =~= "text"@);
+            assert(ascii_lowercase(input.subrange(5, 9)) =~= "html"@);
+            assert(ascii_lowercase(input.subrange(10, 13)) =~= "foo"@);
+            let initial = mime_parse_automaton::take_step::initialize(input);
+            mime_parse_initialize_properties(input, initial);
+            let s = mime_parse_run_one_step(initial);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::SemicolonSkipped);
+            assert(s.position == 10);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            let s = mime_parse_run_one_step(s);
+            assert(s.state == MimeParseState::AwaitingParameterValue);
+            assert(s.position == input.len());
+            let state = mime_parse_run_one_step(s);
+            assert(state.state == MimeParseState::Done);
+            assert(state.parameters =~~= seq![("foo"@, ""@)]);
+            state.subtype.index_of_last_ensures('+');
+        }
 
         fn test() {
+            proof { empty_value_at_eof("text/html;foo="@); }
             let mime = "text/html;foo=".parse::<mime::Mime>().unwrap();
             let type_ = mime.type_().as_str();
             let subtype = mime.subtype().as_str();
@@ -1182,7 +1499,9 @@ macro_rules! parameter_error_cases {
         test_verify_one_file! {
             #[test] $suite verus_code! {
                 use vstd::prelude::*;
-                use vstd::utf8::{is_ascii_chars_encode_utf8, leading_byte_width_1, leading_byte_width_2};
+                use vstd::utf8::{
+                    is_ascii_chars_encode_utf8, leading_byte_width_1, leading_byte_width_2, leading_byte_width_4,
+                };
                 use crate::mime_api::*;
                 use crate::mime_api::MimeParseError::{InvalidToken, MissingEqual};
 
@@ -1217,11 +1536,34 @@ macro_rules! parameter_error_cases {
                     mime_parse_run_one_step(s)
                 }
 
+                // Continue from the value's start without unfolding the earlier name checks again.
+                proof fn invalid_unquoted_value(s: mime_parse_automaton::State, bad: int)
+                    requires
+                        s.invariant(), s.state == MimeParseState::ReadyToParseParameterValue,
+                        s.position <= bad < s.input.len(), s.input[s.position] != '"',
+                        forall|i: int| imply(s.position <= i < bad, is_http_token_code_point(#[trigger] s.input[i])),
+                        !is_http_token_code_point(s.input[bad]),
+                        forall|i: int| imply(s.position <= i < s.input.len(), s.input[i] != ';'),
+                    ensures
+                        mime_parse_run(s).state == MimeParseState::Failure(mime_invalid_token(s.input, bad)),
+                {
+                    hide(mime_parse_run);
+                    hide(collect_code_points);
+                    hide(mime_invalid_token);
+                    reveal(mime_parse_automaton::State::next);
+                    reveal(mime_parse_automaton::State::next_by);
+                    collect_code_points_range(s.input, s.position, s.input.len() as int, |c: char| c != ';');
+                    collect_code_points_range(s.input, s.position, bad, |c: char| is_http_token_code_point(c));
+                    let value = s.input.subrange(s.position, s.input.len() as int);
+                    assert(value[bad - s.position] == s.input[bad]);
+                    mime_parse_run_one_step(s);
+                }
+
                 $(
                     fn $case() {
                         hide(collect_http_quoted_string);
                         hide(mime_invalid_token);
-                        broadcast use mime_parse_step_correct;
+                        hide(mime_parse_run);
                         let result = $input.parse::<mime::Mime>();
                         let ghost expected = $expected;
                         let ghost input = $input@;
@@ -1235,6 +1577,8 @@ macro_rules! parameter_error_cases {
                                     let c = input[i] as u32;
                                     if c == 0xE9 {
                                         assert(leading_byte_width_2(0xE9) == 0xC3) by (bit_vector);
+                                    } else if c == 0x1F980 {
+                                        assert(leading_byte_width_4(0x1F980) == 0xF0) by (bit_vector);
                                     } else {
                                         assert(leading_byte_width_1(c) == c as u8) by (bit_vector)
                                             requires c < 128;
@@ -1247,9 +1591,34 @@ macro_rules! parameter_error_cases {
                             reveal(mime_parse_automaton::State::next_by);
                             // Unfold through the first parameter's value check. The
                             // assertion still concerns the terminal result of the full run.
-                            reveal_with_fuel(mime_parse_run, 8);
                             reveal_with_fuel(collect_code_points, 5);
-                            after_semicolon(input);
+                            let s = after_semicolon(input);
+                            let s = mime_parse_run_one_step(s);
+                            let (name, delimiter) = collect_code_points(
+                                input, s.position, |c: char| c != ';' && c != '=',
+                            );
+                            if let InvalidToken { pos, .. } = expected {
+                                // Give the name's token check a witness when the bad byte is in the name.
+                                let i = pos as int - s.position;
+                                if 0 <= i < name.len() {
+                                    assert(name[i] == input[pos as int]);
+                                }
+                            }
+                            let s = mime_parse_run_one_step(s);
+                            let s = mime_parse_run_one_step(s);
+                            let s = mime_parse_run_one_step(s);
+                            let s = mime_parse_run_one_step(s);
+                            if s.state == MimeParseState::ReadyToParseParameterValue {
+                                assert(s.input == input);
+                                assert(s.position == delimiter + 1);
+                                if s.input[s.position] == ';' {
+                                    let s = mime_parse_run_one_step(s);
+                                    let s = mime_parse_run_one_step(s);
+                                    mime_parse_run_one_step(s);
+                                } else if let InvalidToken { pos, .. } = expected {
+                                    invalid_unquoted_value(s, pos as int);
+                                }
+                            }
                         }
                         assert(match result {
                             Err(e) => error_view(&e) == expected,
@@ -1262,22 +1631,45 @@ macro_rules! parameter_error_cases {
     };
 }
 
+// Step 11.2: reject the first non-SPACE HTTP whitespace after a semicolon.
+parameter_error_cases! {
+    rejects_non_space_whitespace_after_semicolon,
+    tab_after_semicolon: "text/html;\tfoo=bar" => InvalidToken { pos: 10, byte: b'\t' },
+    tab_after_space: "text/html; \tfoo=bar" => InvalidToken { pos: 11, byte: b'\t' },
+    lf_after_semicolon: "text/html;\nfoo=bar" => InvalidToken { pos: 10, byte: b'\n' },
+    cr_after_semicolon: "text/html;\rfoo=bar" => InvalidToken { pos: 10, byte: b'\r' },
+}
+
+// Step 11.3: an empty name before a delimiter fails before any value is parsed.
+parameter_error_cases! {
+    rejects_empty_parameter_names,
+    repeated_semicolon: "text/html;;" => InvalidToken { pos: 10, byte: b';' },
+    empty_name: "text/html;=bar" => InvalidToken { pos: 10, byte: b'=' },
+    empty_name_after_space: "text/html; =bar" => InvalidToken { pos: 11, byte: b'=' },
+    empty_name_before_unterminated_quote: r#"text/html;="abc"# => InvalidToken { pos: 10, byte: b'=' },
+}
+
 // FIXME (fidelity, steps 11.2–11.5): only SPACE may precede a nonempty token name.
 parameter_error_cases! {
     rejects_invalid_parameter_names,
-    tab_after_semicolon: "text/html;\tfoo=bar" => InvalidToken { pos: 10, byte: b'\t' },
-    repeated_semicolon: "text/html;;" => InvalidToken { pos: 10, byte: b';' },
-    empty_name: "text/html;=bar" => InvalidToken { pos: 10, byte: b'=' },
     space_before_equal: "text/html;foo =bar" => InvalidToken { pos: 13, byte: b' ' },
 }
 
 // FIXME: (fidelity, 2026-10-13): Rust rejects these incomplete parameters.
 // The automaton instead skips them and reaches Done (retaining bar=baz in the
 // last case). These assertions deliberately remain required to verify successfully.
+// Steps 11.5–11.6: EOF after a name and a misplaced ';' have distinct errors.
 parameter_error_cases! {
     rejects_incomplete_parameters,
     no_equal: "text/html;foo" => MissingEqual,
     no_equal_before_semicolon: "text/html;foo;" => InvalidToken { pos: 13, byte: b';' },
+    no_equal_before_next_parameter: "text/html;foo;bar=baz" => InvalidToken { pos: 13, byte: b';' },
+}
+
+// Step 11.9.3: here the name has an '=', but the value is empty before ';'.
+parameter_error_cases! {
+    rejects_empty_unquoted_value_before_semicolon,
+    empty_before_final_semicolon: "text/html;foo=;" => InvalidToken { pos: 14, byte: b';' },
     empty_before_semicolon: "text/html;foo=;bar=baz" => InvalidToken { pos: 14, byte: b';' },
 }
 
@@ -1290,12 +1682,12 @@ parameter_error_cases! {
     second_equal: "text/html;foo=a=b" => InvalidToken { pos: 15, byte: b'=' },
     trailing_space: "text/html;foo=bar " => InvalidToken { pos: 17, byte: b' ' },
     non_ascii: "text/html;foo=é" => InvalidToken { pos: 14, byte: 0xC3 },
+    non_ascii_above_latin1: "text/html;foo=🦀" => InvalidToken { pos: 14, byte: 0xF0 },
 }
 
 // FIXME (fidelity): an invalid name takes precedence over MissingQuote.
 parameter_error_cases! {
     rejects_invalid_name_before_unterminated_quote,
-    empty_name: r#"text/html;="abc"# => InvalidToken { pos: 10, byte: b'=' },
     space_before_equal: r#"text/html;foo ="abc"# => InvalidToken { pos: 13, byte: b' ' },
 }
 
@@ -1351,28 +1743,75 @@ test_verify_one_file! {
     } => Ok(())
 }
 
+const QUOTED_VALUE_ERROR: &str = verus_code! {
+    use vstd::utf8::{is_ascii_chars, is_ascii_chars_encode_utf8, leading_byte_width_1};
+
+    proof fn reject_quoted_control(s: mime_parse_automaton::State, bad: int)
+        requires
+            s.invariant(), s.state == MimeParseState::ReadyToParseParameterValue,
+            s.position < bad < s.input.len(), s.input[s.position] == '"',
+            forall|i: int| s.position < i < bad ==>
+                is_rust_quoted_value_char(#[trigger] s.input[i]) && s.input[i] != '"',
+            !is_rust_quoted_value_char(s.input[bad]), is_ascii_chars(s.input.subrange(0, bad)),
+        ensures mime_parse_run(s).state == MimeParseState::Failure(
+            MimeParseError::InvalidToken { pos: bad as nat, byte: s.input[bad] as u8 },
+        ),
+    {
+        hide(mime_parse_run);
+        hide(mime_invalid_token);
+        reveal(mime_parse_automaton::State::next);
+        reveal(mime_parse_automaton::State::next_by);
+        quoted_prefix(s.input, s.position, bad);
+        reveal_with_fuel(http_quoted_string_trace_from, 2);
+        assert(collect_http_quoted_string(s.input, s.position, true)
+            == Err(QuotedStringError::InvalidToken(bad)));
+        mime_parse_run_one_step(s);
+        // The entire prefix is ASCII, so the character and byte offsets coincide.
+        reveal(mime_invalid_token);
+        is_ascii_chars_encode_utf8(s.input.subrange(0, bad));
+        let c = s.input[bad] as u32;
+        assert(leading_byte_width_1(c) == c as u8) by (bit_vector) requires c < 128;
+    }
+};
+
 // FIXME: (proof): The parse precondition and Err assertion are unproved;
 // FromStr does not yet establish rejection of TAB in a quoted value.
+// The proof now checks the InvalidToken payload at the TAB as well as rejection.
 test_verify_one_file! {
-    #[test] rejects_tab_in_quoted_value verus_code! {
-        use vstd::prelude::*;
-
+    #[test] rejects_tab_in_quoted_value &format!("{QUOTED_PARAMETER_PROOFS}{QUOTED_VALUE_ERROR}{}", verus_code! {
         fn test() {
+            proof {
+                let s = html_parameters("text/html;foo=\"a\tb\""@);
+                let s = before_quote(s, "foo"@);
+                reject_quoted_control(s, 16);
+            }
             let result = "text/html;foo=\"a\tb\"".parse::<mime::Mime>();
             assert(result.is_err());
+            assert(match result {
+                Err(e) => error_view(&e) == (MimeParseError::InvalidToken { pos: 16, byte: b'\t' }),
+                Ok(_) => false,
+            });
         }
-    } => Ok(())
+    }) => Ok(())
 }
 
 // FIXME: (proof): The parse precondition and Err assertion are unproved;
 // FromStr does not yet establish rejection of DEL in a quoted value.
+// The proof now checks the InvalidToken payload at the DEL as well as rejection.
 test_verify_one_file! {
-    #[test] rejects_del_in_quoted_value verus_code! {
-        use vstd::prelude::*;
-
+    #[test] rejects_del_in_quoted_value &format!("{QUOTED_PARAMETER_PROOFS}{QUOTED_VALUE_ERROR}{}", verus_code! {
         fn test() {
+            proof {
+                let s = html_parameters("text/html;foo=\"a\u{007F}b\""@);
+                let s = before_quote(s, "foo"@);
+                reject_quoted_control(s, 16);
+            }
             let result = "text/html;foo=\"a\u{007F}b\"".parse::<mime::Mime>();
             assert(result.is_err());
+            assert(match result {
+                Err(e) => error_view(&e) == (MimeParseError::InvalidToken { pos: 16, byte: 0x7F }),
+                Ok(_) => false,
+            });
         }
-    } => Ok(())
+    }) => Ok(())
 }

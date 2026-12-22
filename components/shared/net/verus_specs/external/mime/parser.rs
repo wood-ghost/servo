@@ -17,8 +17,8 @@ use super::http_quoted_string::{
 };
 use super::mime::{MimeView, essence_str_view};
 use super::utils::{
-    ascii_lowercase, collect_code_points, is_http_quoted_string_token_code_point,
-    is_http_token_code_point, is_http_whitespace, remove_trailing_http_whitespace,
+    ascii_lowercase, collect_code_points, is_http_token_code_point, is_http_whitespace,
+    is_rust_quoted_value_char, remove_trailing_http_whitespace,
 };
 
 verus! {
@@ -144,7 +144,7 @@ pub ghost enum MimeParseState {
     AwaitingParameters,
     LoopHead,
     SemicolonSkipped,
-    HttpWhitespaceSkipped,
+    ParameterSpacesSkipped,
     ParameterNameCollected,
     ParameterNameLowercased,
     AwaitingParameterValue,
@@ -334,25 +334,30 @@ state_machine! {
         }
 
         // 11.2 Collect a sequence of code points that are HTTP whitespace from input given position. 
+        // 11.2 mime: Skip only SPACE characters. Reject TAB, LF, and CR with InvalidToken.
         transition! {
-            skip_http_whitespace() {
+            skip_parameter_spaces() {
                 require(pre.state == MimeParseState::SemicolonSkipped);
 
                 let (_, position) = collect_code_points(
                     pre.input,
                     pre.position,
-                    |c: char| is_http_whitespace(c),
+                    |c: char| c == '\u{0020}',
                 );
 
-                update position = position;
-                update state = MimeParseState::HttpWhitespaceSkipped;
+                if position < pre.input.len() && is_http_whitespace(pre.input[position]) {
+                    update state = MimeParseState::Failure(mime_invalid_token(pre.input, position));
+                } else {
+                    update position = position;
+                    update state = MimeParseState::ParameterSpacesSkipped;
+                }
             }
         }
 
         // 11.3 Let parameterName be the result of collecting a sequence of code points that are not U+003B (;) or U+003D (=) from input, given position. 
         transition! {
             collect_parameter_name() {
-                require(pre.state == MimeParseState::HttpWhitespaceSkipped);
+                require(pre.state == MimeParseState::ParameterSpacesSkipped);
 
                 let (parameter_name, position) = collect_code_points(
                     pre.input,
@@ -360,9 +365,18 @@ state_machine! {
                     |c: char| c != '\u{003B}' && c != '\u{003D}',
                 );
 
-                update parameter_name = parameter_name;
-                update position = position;
-                update state = MimeParseState::ParameterNameCollected;
+                // mime: Reject an empty parameter name with InvalidToken unless the cursor is at EOF.
+                if parameter_name.len() == 0 && position < pre.input.len() {
+                    update state = MimeParseState::Failure(mime_invalid_token(pre.input, position));
+                // mime: Reject a parameter name containing non-token characters with
+                // InvalidToken at the first invalid byte, before parsing the value.
+                } else if !parameter_name.all(|c: char| is_http_token_code_point(c)) {
+                    update state = MimeParseState::Failure(mime_component_error(pre.input, pre.position));
+                } else {
+                    update parameter_name = parameter_name;
+                    update position = position;
+                    update state = MimeParseState::ParameterNameCollected;
+                }
             }
         }
 
@@ -384,11 +398,8 @@ state_machine! {
                 if pre.position < pre.input.len() {
                     // 11.5.1 If the code point at position within input is U+003B (;), then continue.
                     if pre.input[pre.position] == '\u{003B}' {
-                        // Preserve the delimiter for the next loop iteration (e.g. foo/bar;foo;).
-                        // Rust mime 0.3.17 comparison (source inspection): text/html;foo;
-                        // is rejected with InvalidToken at the second ';'. WHATWG ignores
-                        // the incomplete parameter and continues, ultimately returning no parameters.
-                        update state = MimeParseState::LoopHead;
+                        // mime: A parameter name must be followed by '='. Reject ';' with InvalidToken.
+                        update state = MimeParseState::Failure(mime_invalid_token(pre.input, pre.position));
                     } else {
                         // 11.5.2 Advance position by 1. (This skips past U+003D (=).) 
                         update position = pre.position + 1;
@@ -397,9 +408,12 @@ state_machine! {
                 } else {
                     // 11.6 If position is past the end of input, then break. 
                     // WHATWG ignores the incomplete parameter and returns those already stored.
-                    // Rust mime 0.3.17 comparison (source inspection): text/html;foo
-                    // is rejected with MissingEqual. WHATWG accepts text/html with no parameters.
-                    update state = MimeParseState::Done;
+                    // mime: At EOF, report MissingEqual only if a name was collected; a trailing semicolon followed by zero or more spaces is valid.
+                    if pre.parameter_name.len() > 0 {
+                        update state = MimeParseState::Failure(MimeParseError::MissingEqual);
+                    } else {
+                        update state = MimeParseState::Done;
+                    }
                 }
             }
         }
@@ -410,8 +424,11 @@ state_machine! {
 
                 // 11.6 If position is past the end of input, then break. 
                 if pre.position >= pre.input.len() {
-                    // Rust mime 0.3.17 comparison (source inspection): text/html;foo=
-                    // is accepted with foo -> "". WHATWG ignores foo and returns no parameters.
+                    // mime: Store the parameter with an empty value if EOF immediately follows '='.
+                    update parameter_value = Seq::empty();
+                    update parameters = pre.parameters.push(
+                        (pre.parameter_name, Seq::empty()),
+                    );
                     update state = MimeParseState::Done;
                 } else {
                     // 11.7. Let parameterValue be null; the phase uses an empty placeholder.
@@ -463,9 +480,15 @@ state_machine! {
                         pre.position,
                         |c: char| c != '\u{003B}',
                     );
-                    update parameter_value = unquoted_value;
-                    update position = unquoted_position;
-                    update state = MimeParseState::UnquotedParameterValueCollected;
+                    // mime: Reject an unquoted parameter value containing non-token
+                    // characters with InvalidToken at the first invalid byte.
+                    if !unquoted_value.all(|c: char| is_http_token_code_point(c)) {
+                        update state = MimeParseState::Failure(mime_component_error(pre.input, pre.position));
+                    } else {
+                        update parameter_value = unquoted_value;
+                        update position = unquoted_position;
+                        update state = MimeParseState::UnquotedParameterValueCollected;
+                    }
                 }
             }
         }
@@ -482,18 +505,22 @@ state_machine! {
 
         // 11.9.3. If parameterValue is the empty string, then continue.
         transition! {
-            continue_after_empty_unquoted_value() {
+            reject_empty_unquoted_value() {
                 require(pre.state == MimeParseState::UnquotedParameterValueTrimmed);
                 require(pre.parameter_value.len() == 0);
-
-                // Rust mime 0.3.17 comparison (source inspection): text/html;foo=;bar=baz
-                // is rejected with InvalidToken at the ';' after '='. WHATWG ignores foo
-                // and continues, ultimately storing bar -> "baz".
-                update state = MimeParseState::LoopHead;
+                // mime: Reject the ';' immediately after '='. Step 11.6 handles EOF.
+                require(0 <= pre.position < pre.input.len() && pre.input[pre.position] == '\u{003B}');
+                update state = MimeParseState::Failure(mime_invalid_token(pre.input, pre.position));
             }
         }
 
         // 11.10. Store the parameter only if all four conditions hold.
+        // NOTE: This transition intentionally differs from mime 0.3.17 in two respects:
+        // 1. It keeps only the first entry for each parameter name. mime retains
+        //    duplicates in insertion order, but get_param() returns the first match.
+        // 2. It preserves the case of charset values. mime converts them to ASCII
+        //    lowercase (e.g. "UTF-8" to "utf-8"). The classifier's charset constants
+        //    already use lowercase "utf-8".
         transition! {
             store_parameter_if_valid() {
                 require(
@@ -511,9 +538,13 @@ state_machine! {
                         ==> is_http_token_code_point(pre.parameter_name[i]));
 
                 // parameterValue solely contains HTTP quoted-string token code points
-                let value_is_valid = forall|i: int| #![auto]
-                    0 <= i < pre.parameter_value.len()
-                        ==> is_http_quoted_string_token_code_point(pre.parameter_value[i]);
+                // mime: Quoted values may contain Unicode beyond U+00FF, but not ASCII
+                // controls or DEL. Unquoted values must be HTTP tokens.
+                let value_is_valid = if pre.state == MimeParseState::QuotedParameterValueCollected {
+                    pre.parameter_value.all(|c: char| is_rust_quoted_value_char(c))
+                } else {
+                    pre.parameter_value.all(|c: char| is_http_token_code_point(c))
+                };
 
                 // mimeType’s parameters[parameterName] does not exist
                 let name_is_absent = forall|i: int| #![auto]
@@ -597,6 +628,19 @@ state_machine! {
                 ==> self.position < self.input.len()
         }
 
+        // Step 11.9.1 excludes whitespace, so trimming cannot turn a nonempty
+        // value into an empty one. An empty value here stopped at a semicolon.
+        #[invariant]
+        pub fn unquoted_value_is_token_or_at_semicolon(&self) -> bool {
+            (self.state == MimeParseState::UnquotedParameterValueCollected
+                || self.state == MimeParseState::UnquotedParameterValueTrimmed) ==> {
+                &&& self.parameter_value.all(|c: char| is_http_token_code_point(c))
+                &&& self.parameter_value.len() == 0 ==> (
+                    0 <= self.position < self.input.len() && self.input[self.position] == '\u{003B}'
+                )
+            }
+        }
+
         #[invariant]
         pub fn done_is_at_end(&self) -> bool {
             self.state == MimeParseState::Done ==> self.position == self.input.len()
@@ -638,10 +682,10 @@ state_machine! {
         #[inductive(check_loop_continuation)]
         fn check_loop_continuation_inductive(pre: Self, post: Self) {}
 
-        #[inductive(skip_http_whitespace)]
-        fn skip_http_whitespace_inductive(pre: Self, post: Self) {
+        #[inductive(skip_parameter_spaces)]
+        fn skip_parameter_spaces_inductive(pre: Self, post: Self) {
             collect_code_points_position_bounds(
-                pre.input, pre.position, |c: char| is_http_whitespace(c),
+                pre.input, pre.position, |c: char| c == '\u{0020}',
             );
         }
 
@@ -682,8 +726,8 @@ state_machine! {
         #[inductive(trim_unquoted_parameter_value)]
         fn trim_unquoted_parameter_value_inductive(pre: Self, post: Self) {}
 
-        #[inductive(continue_after_empty_unquoted_value)]
-        fn continue_after_empty_unquoted_value_inductive(pre: Self, post: Self) {}
+        #[inductive(reject_empty_unquoted_value)]
+        fn reject_empty_unquoted_value_inductive(pre: Self, post: Self) {}
 
         #[inductive(store_parameter_if_valid)]
         fn store_parameter_if_valid_inductive(pre: Self, post: Self) {}
@@ -736,7 +780,7 @@ pub open spec fn mime_parse_phase_rank(state: MimeParseState) -> nat {
         MimeParseState::SubtypeValidated => 12,
         MimeParseState::AwaitingParameters => 11,
         MimeParseState::SemicolonSkipped => 10,
-        MimeParseState::HttpWhitespaceSkipped => 9,
+        MimeParseState::ParameterSpacesSkipped => 9,
         MimeParseState::ParameterNameCollected => 8,
         MimeParseState::ParameterNameLowercased => 7,
         MimeParseState::AwaitingParameterValue => 6,
@@ -802,11 +846,11 @@ pub proof fn mime_parse_next_exists(pre: mime_parse_automaton::State) -> (post: 
             post
         },
         MimeParseState::SemicolonSkipped => {
-            let post = mime_parse_automaton::take_step::skip_http_whitespace(pre);
-            mime_parse_automaton::show::skip_http_whitespace(pre, post);
+            let post = mime_parse_automaton::take_step::skip_parameter_spaces(pre);
+            mime_parse_automaton::show::skip_parameter_spaces(pre, post);
             post
         },
-        MimeParseState::HttpWhitespaceSkipped => {
+        MimeParseState::ParameterSpacesSkipped => {
             let post = mime_parse_automaton::take_step::collect_parameter_name(pre);
             mime_parse_automaton::show::collect_parameter_name(pre, post);
             post
@@ -838,8 +882,8 @@ pub proof fn mime_parse_next_exists(pre: mime_parse_automaton::State) -> (post: 
         },
         MimeParseState::UnquotedParameterValueTrimmed => {
             if pre.parameter_value.len() == 0 {
-                let post = mime_parse_automaton::take_step::continue_after_empty_unquoted_value(pre);
-                mime_parse_automaton::show::continue_after_empty_unquoted_value(pre, post);
+                let post = mime_parse_automaton::take_step::reject_empty_unquoted_value(pre);
+                mime_parse_automaton::show::reject_empty_unquoted_value(pre, post);
                 post
             } else {
                 let post = mime_parse_automaton::take_step::store_parameter_if_valid(pre);
@@ -885,8 +929,8 @@ pub proof fn mime_parse_next_properties(
         create_mime_record() => {}
         enter_loop() => {}
         check_loop_continuation() => {}
-        skip_http_whitespace() => {
-            collect_code_points_position_bounds(pre.input, pre.position, |c: char| is_http_whitespace(c));
+        skip_parameter_spaces() => {
+            collect_code_points_position_bounds(pre.input, pre.position, |c: char| c == '\u{0020}');
         }
         collect_parameter_name() => {
             collect_code_points_position_bounds(pre.input, pre.position, |c: char| c != '\u{003B}' && c != '\u{003D}');
@@ -905,7 +949,7 @@ pub proof fn mime_parse_next_properties(
             }
         }
         trim_unquoted_parameter_value() => {}
-        continue_after_empty_unquoted_value() => {}
+        reject_empty_unquoted_value() => {}
         store_parameter_if_valid() => {}
     }}
 }
@@ -1265,14 +1309,14 @@ pub proof fn mime_parse_input_preserved(
         create_mime_record() => {}
         enter_loop() => {}
         check_loop_continuation() => {}
-        skip_http_whitespace() => {}
+        skip_parameter_spaces() => {}
         collect_parameter_name() => {}
         lowercase_parameter_name() => {}
         handle_parameter_name_delimiter() => {}
         check_parameter_value_available() => {}
         collect_parameter_value() => {}
         trim_unquoted_parameter_value() => {}
-        continue_after_empty_unquoted_value() => {}
+        reject_empty_unquoted_value() => {}
         store_parameter_if_valid() => {}
     }}
 }
@@ -1295,14 +1339,14 @@ pub proof fn done_is_terminal(
             create_mime_record() => {}
             enter_loop() => {}
             check_loop_continuation() => {}
-            skip_http_whitespace() => {}
+            skip_parameter_spaces() => {}
             collect_parameter_name() => {}
             lowercase_parameter_name() => {}
             handle_parameter_name_delimiter() => {}
             check_parameter_value_available() => {}
             collect_parameter_value() => {}
             trim_unquoted_parameter_value() => {}
-            continue_after_empty_unquoted_value() => {}
+            reject_empty_unquoted_value() => {}
             store_parameter_if_valid() => {}
         }}
     }
@@ -1327,14 +1371,14 @@ pub proof fn failure_is_terminal(
             create_mime_record() => {}
             enter_loop() => {}
             check_loop_continuation() => {}
-            skip_http_whitespace() => {}
+            skip_parameter_spaces() => {}
             collect_parameter_name() => {}
             lowercase_parameter_name() => {}
             handle_parameter_name_delimiter() => {}
             check_parameter_value_available() => {}
             collect_parameter_value() => {}
             trim_unquoted_parameter_value() => {}
-            continue_after_empty_unquoted_value() => {}
+            reject_empty_unquoted_value() => {}
             store_parameter_if_valid() => {}
         }}
     }
