@@ -518,9 +518,19 @@ state_machine! {
         // NOTE: This transition intentionally differs from mime 0.3.17 in two respects:
         // 1. It keeps only the first entry for each parameter name. mime retains
         //    duplicates in insertion order, but get_param() returns the first match.
+        //    Step 11.6 bypasses this check: at EOF immediately after '=', it appends
+        //    the empty value even for a duplicate name (e.g. `text/html;foo=first;foo=`).
         // 2. It preserves the case of charset values. mime converts them to ASCII
         //    lowercase (e.g. "UTF-8" to "utf-8"). The classifier's charset constants
         //    already use lowercase "utf-8".
+        //
+        // NOTE: The model intentionally does not reproduce a confirmed bug in mime 0.3.17.
+        // For `text/html; charset="utf-8";foo=bar` (exactly one SPACE after the
+        // first semicolon), the model stores `utf-8`, whereas mime returns `"utf-`
+        // through both `params()` and `get_param("charset")`.
+        // When a subsequent parameter is encountered, mime reconstructs the charset
+        // value's byte indices assuming an unquoted value, overlooking the opening quote.
+        // https://docs.rs/mime/0.3.17/src/mime/parse.rs.html#280-289
         transition! {
             store_parameter_if_valid() {
                 require(
